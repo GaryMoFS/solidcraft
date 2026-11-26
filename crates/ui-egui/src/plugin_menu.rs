@@ -155,6 +155,7 @@ pub(crate) struct Field {
     pub(crate) tip: Option<String>,
     /// A dialog hook's `hint`, drawn under the field while its reply stands (#23623).
     pub(crate) hint: Option<String>,
+    pub(crate) tab: Option<String>,
     pub(crate) required: bool,
     pub(crate) kind: Kind,
     /// Installed-family picker for an otherwise ordinary string.
@@ -386,6 +387,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         craft_plugin::layout::SECTION,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
+        "x-solidcraft-tab",
     ];
     if p.keys().any(|k| !ANNOTATIONS.contains(&k.as_str()) && !allowed.contains(&k.as_str())) {
         return None;
@@ -397,7 +399,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     let words = |k: &str| p.get(k).is_none_or(Value::is_string);
     if !(numeric("minimum") && numeric("maximum") && numeric("multipleOf") && exclusive("exclusiveMinimum") && exclusive("exclusiveMaximum"))
         || !(count("minLength") && count("maxLength"))
-        || !(words("title") && words("description") && words("unit") && words("x-unit") && words("units") && words("format"))
+        || !(words("title") && words("description") && words("unit") && words("x-unit") && words("units") && words("format") && words("x-solidcraft-tab"))
     {
         return None;
     }
@@ -499,6 +501,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             label,
             tip: text("description"),
             hint: None,
+            tab: text("x-solidcraft-tab"),
             required,
             kind,
             font,
@@ -545,6 +548,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         "x-solidcraft-enabled-when",
         craft_plugin::layout::SECTION,
         craft_plugin::layout::HELP,
+        "x-solidcraft-tab",
     ];
     if p.keys().any(|k| !KEYWORDS.contains(&k.as_str())) {
         return None;
@@ -576,7 +580,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         None => Some(None),
         Some(v) => Some(Some(v.as_str()?.trim()).filter(|s| !s.is_empty()).map(str::to_owned)),
     };
-    let (title, tip) = (text("title")?, text("description")?);
+    let (title, tip, tab) = (text("title")?, text("description")?, text("x-solidcraft-tab")?);
     let kind = Kind::Selection { accept, min: min.unwrap_or(0), max, names };
     Some((
         Field {
@@ -584,6 +588,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             label: title.unwrap_or_else(|| key.to_owned()),
             tip,
             hint: None,
+            tab,
             required,
             kind,
             font: false,
@@ -1479,6 +1484,8 @@ pub(crate) struct EntryDialog {
     validation_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     /// Its first result has been shown: later previews leave the user's camera alone.
     preview_drawn: bool,
+    /// Selected tab index when any field declares `x-solidcraft-tab`.
+    pub(crate) active_tab: usize,
 }
 
 struct FileJob {
@@ -1852,6 +1859,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         #[cfg(test)]
         validation_gate: None,
         preview_drawn: false,
+        active_tab: 0,
     });
     if let Some(source) = source {
         select_file(app, id, source);
@@ -3279,28 +3287,55 @@ fn body(
         }
         Some(fields) => {
             follow_units(fields);
+            let mut tabs: Vec<String> = Vec::new();
+            for (field, _) in fields.iter() {
+                if let Some(tab) = field.tab.as_ref()
+                    && !tabs.iter().any(|t| t == tab)
+                {
+                    tabs.push(tab.clone());
+                }
+            }
+            let active_tab_name = if !tabs.is_empty() {
+                if dialog.active_tab >= tabs.len() {
+                    dialog.active_tab = 0;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, tab_name) in tabs.iter().enumerate() {
+                        if ui.selectable_label(dialog.active_tab == idx, tab_name).clicked() {
+                            dialog.active_tab = idx;
+                        }
+                    }
+                });
+                ui.separator();
+                Some(tabs[dialog.active_tab].clone())
+            } else {
+                None
+            };
             ui.add_enabled_ui(editable, |ui| {
                 let mut picks = 0;
                 // Whether the fields under the last collapsible heading are folded away.
                 let mut folded = false;
                 for (field, input) in fields.iter_mut() {
                     let pick_index = picks;
+                    let on_other_tab = active_tab_name
+                        .as_deref()
+                        .is_some_and(|active| field.tab.as_deref().is_some_and(|t| t != active));
                     // A heading ends the previous section even while a condition hides it.
                     if let Some(title) = field.layout.section.as_deref() {
                         folded = false;
                         // The heading itself hides with its field.
-                        if field.visible && title.is_empty() {
+                        if field.visible && !on_other_tab && title.is_empty() {
                             ui_kit::divider(ui, &format!("plugin_dialog:{}", field.key));
-                        } else if field.visible && field.layout.collapsible {
+                        } else if field.visible && !on_other_tab && field.layout.collapsible {
                             let salt = ("plugin_dialog_section", id, &field.key);
                             folded = ui_kit::section(ui, salt, title, true, |_| ()).is_none();
-                        } else if field.visible {
+                        } else if field.visible && !on_other_tab {
                             ui_kit::section_heading(ui, title);
                         }
                     }
                     // A folded field that Run would refuse is still drawn, so its problem is never hidden.
                     let refused = || field_errors.contains_key(&field.key) || params(&[(field.clone(), input.clone())]).is_err();
-                    if !field.visible || (folded && !refused()) {
+                    if !field.visible || on_other_tab || (folded && !refused()) {
                         if matches!(input, Input::Selection(_)) {
                             picks += 1;
                         }
