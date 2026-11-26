@@ -113,6 +113,7 @@ impl Colors {
 pub struct SketchPreview {
     pub sketch: std::sync::Arc<solidcraft_engine::doc::SolvedSketch>,
     pub curves: Vec<usize>,
+    pub wires: Vec<usize>,
     pub points: Vec<usize>,
     /// The drawn 3D curves that are new or changed (a Fillet on two 3D lines, #21319).
     pub wires: Vec<usize>,
@@ -1795,6 +1796,8 @@ pub(crate) fn sketch_changes(
     let old_curves = old.into_iter().flat_map(|s| s.sketch.curves.iter().map(|c| (c.id.as_str(), c))).collect::<std::collections::HashMap<_, _>>();
     let old_points =
         old.into_iter().flat_map(|s| s.sketch.points.iter().map(|p| (p.id.as_str(), p.pos))).collect::<std::collections::HashMap<_, _>>();
+    let old_wires =
+        old.into_iter().flat_map(|s| s.sketch.wires.iter().map(|w| (w.id.as_str(), w.pts.as_slice()))).collect::<std::collections::HashMap<_, _>>();
     let indices = sketch
         .sketch
         .curves
@@ -1804,6 +1807,16 @@ pub(crate) fn sketch_changes(
             let unchanged = old_curves.get(curve.id.as_str()).is_some_and(|previous| {
                 previous.kind == curve.kind && curve.kind.point_ids().iter().all(|i| old.and_then(|s| s.sketch.point(*i)) == sketch.sketch.point(*i))
             });
+            if unchanged { None } else { Some(index) }
+        })
+        .collect::<Vec<_>>();
+    let wires = sketch
+        .sketch
+        .wires
+        .iter()
+        .enumerate()
+        .filter_map(|(index, wire)| {
+            let unchanged = old_wires.get(wire.id.as_str()).is_some_and(|previous| *previous == wire.pts.as_slice());
             if unchanged { None } else { Some(index) }
         })
         .collect::<Vec<_>>();
@@ -1979,7 +1992,8 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     if !app.dialog.as_ref().is_some_and(|d| {
         matches!(d.kind, crate::dialogs::Kind::SketchModify(_) | crate::dialogs::Kind::InsertDrawing(_) | crate::dialogs::Kind::InsertAirfoil(_))
             && d.previews()
-    }) {
+    }) && crate::plugin_menu::preview_commands(app).is_none()
+    {
         return;
     }
     // An Insert SVG/DXF window's preview is the drawing at the sketch's origin, moved here by
@@ -2011,6 +2025,21 @@ pub(crate) fn paint_sketch(
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
     for index in &preview.curves {
         crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+    }
+    for index in &preview.wires {
+        if let Some(wire) = sketch.sketch.wires.get(*index) {
+            if wire.pts.len() == 1 {
+                if let Some(point) = proj.to_screen(wire.pts[0]) {
+                    painter.circle_filled(point, 3.0, stroke.color);
+                }
+            } else {
+                for seg in wire.pts.windows(2) {
+                    if let (Some(a), Some(b)) = (proj.to_screen(seg[0]), proj.to_screen(seg[1])) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+        }
     }
     for index in &preview.points {
         let point = sketch.sketch.point(*index).map(|q| place.map_or(q, |p| crate::dialogs_insert_drawing::placed(q, p)));
@@ -2691,8 +2720,24 @@ mod tests {
         assert_eq!(built.sketches.len(), 1);
         for preview in &built.sketches {
             assert_eq!(preview.curves, vec![0, 1]);
+            assert!(preview.wires.is_empty());
             assert!(preview.points.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sketch_preview_includes_3d_wires() -> Result<(), Box<dyn std::error::Error>> {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"}))?;
+        s.execute("sketch.options", &json!({"sketch_3d":true}))?;
+        let before = s.model.state();
+        s.execute("sketch.line3d", &json!({"points":[[0,0,0],[10,0,5],[10,10,5]]}))?;
+        let after = s.model.state();
+        let built = build(&before, &after, colors());
+        assert_eq!(built.sketches.len(), 1);
+        assert_eq!(built.sketches[0].wires, vec![0, 1]);
+        assert!(built.sketches[0].curves.is_empty());
         Ok(())
     }
 
