@@ -3,10 +3,10 @@
 //! The menu sits after File in the application bar (desktop builds only; the web build runs no
 //! plugins). "Install plugin…" comes first, then one row per command of each installed plugin
 //! that is turned on in Preferences › Plugins, labelled by [`command_title`]. A plugin with more
-//! than one command gets a submenu named after the plugin. The Model tab of the ribbon has a
-//! Plugins group with individual commands or explicitly declared menus ([`ribbon_buttons`]).
-//! A plugin turned off shows in neither place, and nothing opens or runs until the user picks
-//! one specific command.
+//! than one command gets a submenu named after the plugin. The Plugins tab of the ribbon has a
+//! Plugins group with one button per plugin ([`ribbon_buttons`], with a split dropdown when it
+//! has several commands). A plugin turned off shows in neither place, and nothing opens or runs
+//! until the user picks one specific command.
 //!
 //! Choosing an entry opens a dialog built from its `input_schema`: a number field, a whole number
 //! field, a checkbox, a dropdown, a text field or a selection field per property. A selection
@@ -901,11 +901,23 @@ pub(crate) fn command_icon<'a>(plugin: &'a Listed, entry: &solidcraft_engine::pl
         .map_or(crate::plugin_images::GENERIC, String::as_str)
 }
 
+fn host_menu_name(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "plugins" | "file" | "help")
+}
+
+fn host_tab_name(name: &str) -> bool {
+    crate::workspace::choosable_tabs().chain(["SKETCH"]).any(|tab| tab.eq_ignore_ascii_case(name.trim()))
+}
+
+fn ribbon_slot_label(entry: &solidcraft_engine::plugin::Entry) -> Option<String> {
+    slot_name(entry, "ribbon").filter(|name| !host_tab_name(name))
+}
+
 /// A plugin command's title, in the menu, on its ribbon button and on its dialog: the entry's
-/// `menu` slot name when it declares one, else the plugin's name when the plugin has this one
-/// command, else the entry's own name.
+/// `menu` slot name when it declares a display title, else the plugin's name when the plugin has
+/// this one command, else the entry's own name.
 pub(crate) fn command_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
-    match slot_name(entry, "menu") {
+    match slot_name(entry, "menu").filter(|name| !host_menu_name(name)) {
         Some(name) => name,
         None if plugin.entries.len() == 1 => plugin.name.clone(),
         None => entry.name.clone(),
@@ -963,29 +975,50 @@ pub(crate) fn shown(app: &SolveApp, plugin: &Listed) -> bool {
     crate::plugins::enabled(app, &plugin.id)
 }
 
-/// A command or an explicitly declared menu in the ribbon's Plugins group.
+/// One entry inside a plugin's ribbon split dropdown.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RibbonEntry {
+    /// `plugin_entry:<plugin id>:<entry name>`.
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) name: String,
+    pub(crate) icon: String,
+}
+
+/// A command, a plugin's collapsed commands or an explicitly declared menu in the ribbon's
+/// Plugins group.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RibbonButton {
-    /// `plugin_entry:<plugin id>:<entry name>` or `plugin_group:<plugin id>:<index>`.
+    /// `plugin_entry:<plugin id>:<entry name>` (of the plugin's first entry when it has a split
+    /// dropdown) or `plugin_group:<plugin id>:<index>`.
     pub(crate) id: String,
-    /// The group's declared label, or the entry's `ribbon` slot name, else its [`command_title`].
+    /// The group's declared label, the plugin's ribbon label, or the entry's [`command_title`].
     pub(crate) label: String,
     /// Its accessible name and hover text: the plugin's name, and the command's when it differs.
     pub(crate) name: String,
     /// The group's package icon, or the command's icon ([`command_icon`]).
     pub(crate) icon: String,
+    /// The plugin of a split dropdown button; empty on a command or declared group button.
+    pub(crate) plugin_id: String,
+    /// The plugin's name, shown on its split dropdown heading and accessible label.
+    pub(crate) split_name: String,
+    /// Every command a split dropdown button opens (several), in manifest order; empty on any
+    /// other button.
+    pub(crate) entries: Vec<RibbonEntry>,
 }
 
 /// A saved individual pin always keeps the entry accessible as its own button. Toolbar layouts
-/// store namespaced command ids; accept the Model Plugins button id too.
+/// store namespaced command ids; accept the Plugins button id too.
 fn individually_pinned(app: &SolveApp, plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> bool {
     let command = format!("{}.{}", plugin.id, entry.name);
     let button = format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name);
     app.toolbar_custom.panels.values().any(|ids| ids.iter().any(|id| *id == command || *id == button))
 }
 
-/// Explicit menus replace only their own entries. Without declarations, the menu's original
-/// order, labels and individual buttons are preserved. Empty on the web build.
+/// The Plugins tab's Plugins group. A plugin's explicitly declared menus are buttons of their own
+/// and its individually pinned commands stay single buttons; all its other commands are one
+/// button, with a split dropdown when there are several. Empty on the web build, which runs no
+/// plugins.
 pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
     if cfg!(target_arch = "wasm32") {
         return Vec::new();
@@ -999,22 +1032,56 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 label: group.label.trim().to_owned(),
                 name: format!("{}: {}", plugin.name, group.label.trim()),
                 icon: icon.to_owned(),
+                plugin_id: String::new(),
+                split_name: String::new(),
+                entries: Vec::new(),
             });
         }
+        let mut loose = Vec::new();
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
-            if (grouped || !entry_shows_in_model_group(entry)) && !individually_pinned(app, plugin, entry) {
+            let pinned = individually_pinned(app, plugin, entry);
+            if (grouped || !entry_shows_in_model_group(entry)) && !pinned {
                 continue;
             }
             let title = command_title(plugin, entry);
             let name = if title == plugin.name { title.clone() } else { format!("{}: {title}", plugin.name) };
-            buttons.push(RibbonButton {
+            let item = RibbonEntry {
                 id: format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name),
-                label: slot_label_or_name(entry, "ribbon").unwrap_or(title),
+                label: title,
                 name,
                 icon: command_icon(plugin, entry).to_owned(),
-            });
+            };
+            if pinned {
+                buttons.push(RibbonButton {
+                    label: slot_label_or_name(entry, "ribbon").filter(|l| !host_tab_name(l)).unwrap_or_else(|| item.label.clone()),
+                    id: item.id,
+                    name: item.name,
+                    icon: item.icon,
+                    plugin_id: String::new(),
+                    split_name: String::new(),
+                    entries: Vec::new(),
+                });
+            } else {
+                loose.push((entry, item));
+            }
         }
+        let Some((first, first_item)) = loose.first().cloned() else { continue };
+        let label = if loose.len() == 1 {
+            slot_label_or_name(first, "ribbon").filter(|l| !host_tab_name(l)).unwrap_or_else(|| first_item.label.clone())
+        } else {
+            ribbon_slot_label(first).unwrap_or_else(|| plugin.name.clone())
+        };
+        let split = loose.len() > 1;
+        buttons.push(RibbonButton {
+            id: first_item.id.clone(),
+            label,
+            name: first_item.name.clone(),
+            icon: first_item.icon.clone(),
+            plugin_id: if split { plugin.id.clone() } else { String::new() },
+            split_name: if split { plugin.name.clone() } else { String::new() },
+            entries: if split { loose.into_iter().map(|(_, item)| item).collect() } else { Vec::new() },
+        });
     }
     buttons
 }
