@@ -1707,13 +1707,13 @@ mod native {
         assert_eq!(s.undo.len(), undo);
 
         s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300})).unwrap();
-        m["runtime"]["limits"]["deadline_ms"] = json!(80000);
+        m["runtime"]["limits"]["deadline_ms"] = json!(400000);
         std::fs::write(&path, m.to_string()).unwrap();
         let requested = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
         let refusal = f.run(&mut s).unwrap_err();
-        assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
+        assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 400000, allowed: 300000 }));
         assert!(refusal.to_string().contains("max_deadline_ms in the --plugin-limits file"));
-        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300,"max_deadline_ms":80000})).unwrap();
+        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300,"max_deadline_ms":400000})).unwrap();
         let approved = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
         assert_eq!(approved["within_host_limits"], true);
         assert_eq!(approved["approval"], requested["approval"], "the user's ceilings never change the approved package");
@@ -3449,7 +3449,7 @@ mod native {
             (|m: &mut Value| m["id"] = json!("Sample"), "id"),
             (|m: &mut Value| m["capabilities"] = json!(["commands@0.3"]), "capabilities"),
             (|m: &mut Value| m["runtime"]["commands"] = json!(["file.export"]), "runtime.commands"),
-            (|m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(60_000), "runtime.limits.deadline_ms"),
+            (|m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(400_000), "runtime.limits.deadline_ms"),
             (|m: &mut Value| m["runtime"]["limits"]["fuel"] = json!(10_000_000_000_001_u64), "runtime.limits.fuel"),
             (|m: &mut Value| m["runtime"]["limits"]["host_calls"] = json!(300), "runtime.limits.host_calls"),
             (|m: &mut Value| m["runtime"]["module"] = json!("missing.wasm"), "runtime.module"),
@@ -4213,7 +4213,7 @@ fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     let defaults = HostLimits::default();
     assert_eq!((defaults.max_fuel, defaults.max_memory_mib), (100_000_000_000, 128));
     assert_eq!(serde_json::to_value(defaults).unwrap()["max_host_calls"], 256);
-    assert_eq!(serde_json::to_value(defaults).unwrap()["max_deadline_ms"], 30000);
+    assert_eq!(serde_json::to_value(defaults).unwrap()["max_deadline_ms"], 300000);
     let request = Limits::default();
     assert_eq!((request.fuel, request.memory_mib, request.deadline_ms), (10_000_000, 64, 5000));
     assert_eq!(serde_json::to_value(&request).unwrap()["host_calls"], 256);

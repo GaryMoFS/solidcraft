@@ -1688,6 +1688,30 @@ pub(crate) struct Running {
     received: Option<Value>,
     /// The design copied by the worker at dispatch, retained with any deferred reply.
     source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
+    /// SolidCraft fork: when the run was sent (ms), for the "running... N s" indicators.
+    started: f64,
+}
+
+/// SolidCraft fork: the plugin command running now (its dialog's title) and since when (ms), so
+/// the viewport can show a spinner with the seconds and a Cancel while a long build such as a
+/// full-teeth bevel gear runs, instead of a window that looks frozen.
+pub(crate) fn running_now(app: &SolveApp) -> Option<(String, f64)> {
+    app.plugin_menu
+        .dialogs
+        .iter()
+        .filter_map(|d| d.running.as_ref().filter(|r| r.received.is_none()).map(|r| (d.label.clone(), r.started)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// SolidCraft fork: stop every plugin run still computing, as each dialog's Cancel does; nothing
+/// of them is applied.
+pub(crate) fn stop_running(app: &mut SolveApp) {
+    for dialog in &app.plugin_menu.dialogs {
+        if let Some(running) = dialog.running.as_ref().filter(|r| r.received.is_none()) {
+            running.ticket.stop();
+            app.plugin_menu.folder_consents.remove(&running.serial);
+        }
+    }
 }
 
 /// Open the dialog of entry `e` of listed plugin `p`.
@@ -2797,7 +2821,7 @@ fn queue(app: &mut SolveApp, id: u64, request: Value, consent: Option<solidcraft
     }
     app.control_held.push_back(req);
     if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
-        dialog.running = Some(Running { serial, reply, ticket, received: None, source_guard: None });
+        dialog.running = Some(Running { serial, reply, ticket, received: None, source_guard: None, started: crate::now_ms() });
         dialog.revalidated = false;
         dialog.error = None;
         dialog.result = None;
@@ -3418,7 +3442,11 @@ fn body(
             && preview_commands(app).is_some_and(|(id, _, _)| id == dialog.id)
         {
             if app.preview.busy {
-                ui_kit::status_line(ui, "Computing preview...", ui_kit::StatusTone::Dim);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui_kit::status_line(ui, "Computing preview...", ui_kit::StatusTone::Dim);
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             } else if let Some(error) = &app.preview.error {
                 ui_kit::status_line(ui, &solidcraft_ui_text::format("ui.plugin_dialog_preview_failed", &[("error", error)]), ui_kit::StatusTone::Dim);
             }
@@ -3439,8 +3467,14 @@ fn body(
     if dialog.picks_cleared {
         ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_picks_cleared"), ui_kit::StatusTone::Warning);
     }
-    if dialog.running.as_ref().is_some_and(|running| running.received.is_none()) {
-        ui_kit::status_line(ui, tr!(app, "ui.plugin_dialog_running"), ui_kit::StatusTone::Dim);
+    if let Some(running) = dialog.running.as_ref().filter(|running| running.received.is_none()) {
+        // SolidCraft fork: a spinner and the seconds, so a long run does not look frozen.
+        let seconds = ((crate::now_ms() - running.started) / 1000.0).floor().max(0.0);
+        let text = solidcraft_ui_text::format("ui.plugin_running_seconds", &[("seconds", &format!("{seconds:.0}"))]);
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new());
+            ui_kit::status_line(ui, &text, ui_kit::StatusTone::Dim);
+        });
     } else if let Some(error) = &dialog.error {
         ui_kit::status_line(ui, error, ui_kit::StatusTone::Error);
     } else if let Some(why) = why_not

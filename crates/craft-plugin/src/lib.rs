@@ -26,7 +26,10 @@ pub const MAX_IMPORT_DESIGN_BYTES: usize = 256 * 1024 * 1024;
 /// The largest file an exporter may return (RFC 0015 §4: 256 MiB output).
 pub const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Default host deadline ceilings; users may approve larger guest compute budgets.
-pub const MAX_COMMAND_DEADLINE_MS: u64 = 30_000;
+/// SolidCraft fork (plugin-manual-preview-and-deadline): commands default to 300 s, not
+/// upstream's 30 s, so heavy plugins (GM Gear Suite asks 180 s) install and run with no
+/// change in Preferences.
+pub const MAX_COMMAND_DEADLINE_MS: u64 = 300_000;
 pub const MAX_IMPORTER_DEADLINE_MS: u64 = 600_000;
 /// A long job (an entry with `"job": true`) runs for at most ten minutes. The limit is fixed: a
 /// plugin that needs longer asks for it through its own limits, not an app-wide setting.

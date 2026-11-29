@@ -215,7 +215,7 @@ fn deliver_form_reply(app: &mut SolveApp, value: Value) {
     let source_guard =
         solidcraft_engine::schema::plugin::FormGuard { document_id: app.session.document_id.clone(), revision: app.session.design_revision() };
     app.plugin_menu.dialogs.last_mut().unwrap().running =
-        Some(Running { serial: request.serial, reply, ticket: request.ticket, received: None, source_guard: Some(source_guard) });
+        Some(Running { serial: request.serial, reply, ticket: request.ticket, received: None, source_guard: Some(source_guard), started: 0.0 });
 }
 
 #[test]
