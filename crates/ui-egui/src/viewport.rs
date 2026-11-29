@@ -10023,11 +10023,14 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
     let computing_since = app.computing_since().filter(|_| !panel);
     let agent_computing = app.agent_computing().is_some() && !panel;
+    // SolidCraft fork: a plugin command running (a full-teeth gear can take minutes).
+    let plugin_running = crate::plugin_menu::running_now(app);
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
     // runs from the frames `due` sees.
     if placement_hint.is_none()
         && app.status.is_none()
         && computing_since.is_none()
+        && plugin_running.is_none()
         && !agent_computing
         && crate::space_mouse_offer::offerable(app).is_none()
         && !crate::wheel_hint::pending(app)
@@ -10251,6 +10254,27 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         } else {
             app.status = None;
         }
+    }
+    if let Some((name, since)) = plugin_running {
+        // SolidCraft fork: the plugin's name, a spinner, the seconds and a Cancel, so a long
+        // plugin run never looks like a frozen window.
+        let seconds = ((crate::now_ms() - since) / 1000.0).floor().max(0.0);
+        let text = solidcraft_ui_text::format("ui.plugin_running_toast", &[("name", &name), ("seconds", &format!("{seconds:.0}"))]);
+        let cancel = app.tr_label("Cancel").to_string();
+        let actions: Vec<(&str, ToastKind)> = vec![(cancel.as_str(), ToastKind::Secondary)];
+        if let Some((r, clicked, buttons)) = paint_toast_with(ui, free, text, ToastLead::Spinner, &actions) {
+            if let Some(button) = buttons.first() {
+                crate::scenario::publish_handle("toast:plugin_running:cancel", button.center());
+            }
+            if clicked == Some(0) {
+                crate::plugin_menu::stop_running(app);
+            }
+            obstacles.push(r);
+            crate::scenario::publish_rect("toast:plugin_running", r);
+            free.max.y = r.top() - t.space_8;
+            shown.push(r);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(since) = computing_since {
         let seconds = ((crate::now_ms() - since) / 1000.0).floor().max(0.0);

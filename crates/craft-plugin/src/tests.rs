@@ -731,16 +731,16 @@ fn larger_manifests_fit_without_removing_input_descriptions() {
 #[test]
 fn call_and_deadline_requests_are_host_policy() {
     let mut value = manifest();
-    value["runtime"]["limits"] = json!({"fuel":1000000,"memory_mib":64,"host_calls":300,"deadline_ms":80000});
+    value["runtime"]["limits"] = json!({"fuel":1000000,"memory_mib":64,"host_calls":300,"deadline_ms":400000});
     let requested = parse(&value).unwrap().runtime.unwrap().limits;
-    assert_eq!((requested.host_calls, requested.deadline_ms), (300, 80000));
+    assert_eq!((requested.host_calls, requested.deadline_ms), (300, 400000));
     let defaults = HostLimits::default();
-    assert_eq!((defaults.max_host_calls, defaults.max_deadline_ms), (256, 30000));
+    assert_eq!((defaults.max_host_calls, defaults.max_deadline_ms), (256, 300000));
     assert_eq!(parse(&manifest()).unwrap().runtime.unwrap().limits.host_calls, 256);
     assert_eq!(defaults.check(&requested), Err(HostError::OverCeiling { limit: "host_calls".into(), requested: 300, allowed: 256 }));
     let raised_calls = HostLimits { max_host_calls: 300, ..defaults };
-    assert_eq!(raised_calls.check(&requested), Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
-    assert!(HostLimits { max_deadline_ms: 80000, ..raised_calls }.check(&requested).is_ok());
+    assert_eq!(raised_calls.check(&requested), Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: 400000, allowed: 300000 }));
+    assert!(HostLimits { max_deadline_ms: 400000, ..raised_calls }.check(&requested).is_ok());
     // Importers keep their existing native-import count and ten-minute ceiling.
     assert!(defaults.check_importer(&Limits { deadline_ms: 600000, host_calls: 1 << 20, ..Limits::default() }).is_ok());
     assert_eq!(

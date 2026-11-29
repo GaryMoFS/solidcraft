@@ -4263,7 +4263,9 @@ pub(crate) fn migrate_gruvbox(p: &mut Prefs) {
 /// those instead of dropping them.
 fn limit_disabled_plugins(mut p: Prefs) -> Prefs {
     let defaults = solidcraft_engine::plugin::HostLimits::default();
-    if p.plugin_max_deadline_ms == 0 {
+    // SolidCraft fork: 30000 is upstream's untouched default (saved by a stock build); lift it to
+    // this build's default so plugins that need longer still run with no change in Preferences.
+    if p.plugin_max_deadline_ms == 0 || p.plugin_max_deadline_ms == 30_000 {
         p.plugin_max_deadline_ms = defaults.max_deadline_ms;
     }
     if p.plugin_max_host_calls == 0 {
