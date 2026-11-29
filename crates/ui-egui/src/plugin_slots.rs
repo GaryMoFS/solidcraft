@@ -22,12 +22,12 @@ use solidcraft_engine::plugin::UiSlot;
 pub(crate) struct Item {
     pub command: String,
     pub plugin: String,
-    pub entry: String,
+    pub button_label: String,
     pub label: String,
     pub slot: Slot,
     /// An importer chooses its own file, so it needs no open design.
     pub importer: bool,
-    /// The command's icon: its own from the package, else the generic plugin icon.
+    /// The entry's icon: its own from the package, else the generic plugin icon.
     pub icon: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,14 +105,11 @@ pub(crate) fn set_context(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     let _ = (app, ctx);
 }
-/// The ribbon tab a manifest's `ribbon` slot names, when it is one besides Model or Plugins.
-/// The Plugins tab's Plugins group already holds every plugin, so a slot that names Model,
-/// Plugins or no tab is not drawn a second time.
+/// The ribbon tab a manifest's `ribbon` slot names, when it is one besides Model. Model's Plugins
+/// group already holds every plugin command (and labels it with the slot's name), so a slot that
+/// names Model or no tab is not drawn a second time.
 pub(crate) fn ribbon_name(name: &str) -> Option<&'static str> {
-    crate::workspace::choosable_tabs()
-        .chain(["SKETCH"])
-        .find(|tab| tab.eq_ignore_ascii_case(name.trim()))
-        .filter(|tab| !matches!(*tab, "MODEL" | "PLUGINS"))
+    crate::workspace::choosable_tabs().chain(["SKETCH"]).find(|tab| tab.eq_ignore_ascii_case(name.trim())).filter(|tab| *tab != "MODEL")
 }
 pub(crate) fn menu_name(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -126,14 +123,14 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
     let mut items = Vec::new();
     for entry in &plugin.entries {
         for slot in &entry.slots {
-            let slot = match slot {
-                UiSlot::Menu { name } => {
+            let (slot, slot_label) = match slot {
+                UiSlot::Menu { name, label } => {
                     let Some(name) = menu_name(name) else { continue };
-                    Slot::Menu(name)
+                    (Slot::Menu(name), label.as_deref())
                 }
-                UiSlot::Ribbon { name } => {
+                UiSlot::Ribbon { name, label, .. } => {
                     let Some(name) = ribbon_name(name) else { continue };
-                    Slot::Ribbon(name)
+                    (Slot::Ribbon(name), label.as_deref())
                 }
             };
             let command = format!("{}.{}", plugin.id, entry.name);
@@ -143,11 +140,17 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
             if items.iter().any(|item: &Item| item.command == command && item.slot == slot) {
                 continue;
             }
+            let button_label = slot_label
+                .filter(|l| !l.trim().is_empty())
+                .map(str::trim)
+                .or_else(|| (!entry.label.trim().is_empty()).then(|| entry.label.trim()))
+                .unwrap_or(entry.name.as_str())
+                .to_owned();
             items.push(Item {
                 command,
                 plugin: plugin.name.clone(),
-                entry: entry.name.clone(),
-                label: format!("{} · {}", plugin.name, entry.name),
+                button_label: button_label.clone(),
+                label: format!("{} · {}", plugin.name, button_label),
                 slot,
                 importer: entry.kind == solidcraft_engine::plugin::EntryKind::Importer,
                 icon: crate::plugin_menu::command_icon(plugin, entry).to_owned(),
@@ -161,7 +164,7 @@ pub(crate) fn invalidate(app: &mut SolveApp) {
     app.plugin_slots.items.clear();
     app.plugin_slots.scanned = None;
     app.plugin_slots.inventory = None;
-    // The Plugins menu and the Plugins tab's Plugins group read the installed plugins again.
+    // The Plugins menu and the Model tab's Plugins group read the installed plugins again.
     app.plugin_menu.loaded = false;
 }
 
@@ -175,6 +178,7 @@ fn discovered(app: &mut SolveApp, inventory: Inventory) {
         }
         app.plugin_slots.items = inventory.plugins.iter().flat_map(declared).take(8192).collect();
     }
+    crate::plugin_workspaces::discovered(app, &inventory.plugins);
     let root = inventory.root.clone();
     // The Plugins menu and the Model tab's ribbon list what this scan found, once, here: no frame
     // reads the plugin folders itself (#21594).
@@ -442,10 +446,10 @@ impl RibbonGroup {
                 .map(|entry| ribbon::Button {
                     id: &entry.command,
                     run: &entry.command,
-                    label: &entry.entry,
+                    label: &entry.button_label,
                     name: &entry.label,
-                    icon: "prefs_plugins",
-                    size: ribbon::ButtonSize { width: ribbon::button_width(ui.painter(), &entry.entry), min_width: ribbon::BUTTON_MIN_WIDTH },
+                    icon: &entry.icon,
+                    size: ribbon::ButtonSize { width: ribbon::button_width(ui.painter(), &entry.button_label), min_width: ribbon::BUTTON_MIN_WIDTH },
                     planned: false,
                     enabled: true,
                     pressed: false,
@@ -464,15 +468,7 @@ impl RibbonGroup {
             more: self
                 .entries
                 .iter()
-                .map(|e| ribbon::MoreRow {
-                    id: &e.command,
-                    label: &e.label,
-                    icon: "prefs_plugins",
-                    shortcut: "",
-                    enabled: true,
-                    checked: None,
-                    hint: None,
-                })
+                .map(|e| ribbon::MoreRow { id: &e.command, label: &e.label, icon: &e.icon, shortcut: "", enabled: true, checked: None, hint: None })
                 .collect(),
         }
     }
@@ -571,14 +567,16 @@ mod tests {
             approval: String::new(),
             disabled: false,
             groups: Default::default(),
+            ribbon_groups: Vec::new(),
             images: Default::default(),
+            declarations: Default::default(),
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
             entries: serde_json::from_value(json!([
                 {"name":"report","effect":"read","slots":[
                     {"kind":"menu","name":"Manufacturing"}, {"kind":"menu","name":"Plugins"},
-                    {"kind":"ribbon","name":"Manufacturing"}, {"kind":"ribbon","name":"Model"}, {"kind":"ribbon","name":"Plugins"}, {"kind":"ribbon","name":"inspect"}
+                    {"kind":"ribbon","name":"Manufacturing"}, {"kind":"ribbon","name":"Model"}, {"kind":"ribbon","name":"inspect"}
                 ]},
                 {"name":"measure","effect":"read","slots":[
                     {"kind":"menu","name":" file "}, {"kind":"menu","name":"FILE"}, {"kind":"menu","name":"hElP"}
@@ -592,13 +590,11 @@ mod tests {
             pictures: Vec::new(),
         };
         let items = declared(&plugin);
-        assert_eq!(items.len(), 3, "unmapped menus and the Model and Plugins tabs are omitted and repeated placements are deduplicated");
+        assert_eq!(items.len(), 3, "unmapped menus and the Model tab are omitted and repeated placements are deduplicated");
         assert_eq!(items[0].slot, Slot::Ribbon("INSPECT"));
         assert_eq!(items[1].slot, Slot::Menu("File"));
         assert_eq!(items[2].slot, Slot::Menu("Help"));
         assert_eq!(menu_name("Manufacturing"), None);
-        assert_eq!(ribbon_name("Model"), None);
-        assert_eq!(ribbon_name("Plugins"), None);
     }
 
     /// A plugin folder deleted by hand takes the pictures chosen for its backgrounds with it.

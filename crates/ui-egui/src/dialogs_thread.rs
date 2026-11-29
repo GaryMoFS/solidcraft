@@ -215,6 +215,7 @@ fn tap_drill_label(size: &TappedThread) -> String {
 /// refuses it ([`ThreadForm::refused`]).
 const FORMS: &[(&str, ThreadForm)] = &[
     ("ISO metric", ThreadForm::Metric),
+    ("thread.form_unified", ThreadForm::Unified),
     ("Trapezoidal (ISO 2904)", ThreadForm::Trapezoidal),
     ("Acme (ASME B1.5)", ThreadForm::Acme),
     ("Buttress (DIN 513)", ThreadForm::Buttress),
@@ -237,38 +238,10 @@ const STARTS_AT: &[&str] = &["None", "Chamfer"];
 /// The thread's inner end: a square stop (the groove ends in its own profile) or a fade
 /// (ISO 3508's runout).
 const ENDS_AT: &[&str] = &["thread.end_square", "ui.fade"];
-/// A Thread feature's inner end, which can also end in a relief groove (a tapped hole's can't).
-const THREAD_ENDS_AT: &[&str] = &["thread.end_square", "ui.fade", "thread.end_relief"];
 const FLANKS: &[(&str, SteepFlank)] = &[("End", SteepFlank::End), ("Start", SteepFlank::Start)];
-const TOLERANCE_CLASSES: &[&str] = &[
-    "Basic profile",
-    "6H/6g (general purpose)",
-    "4H",
-    "5H",
-    "6H",
-    "7H",
-    "8H",
-    "4G",
-    "5G",
-    "6G",
-    "7G",
-    "8G",
-    "4h",
-    "6h",
-    "8h",
-    "4g",
-    "6g",
-    "8g",
-    "4f",
-    "6f",
-    "8f",
-    "4e",
-    "6e",
-    "8e",
-];
 
 /// The pick of the end the thread is measured from (`from`).
-const START_END: &str = "Start end (optional)";
+const START_END: &str = "Start side (optional)";
 /// The face or plane an Up To extent runs to (`up_to`).
 const UP_TO: &str = "Up to";
 const UP_TO_ACCEPT: Accept = FACES | PLANES;
@@ -321,18 +294,12 @@ pub struct Options {
     /// An index into the extents (full, length, up to).
     pub extent: usize,
     pub ease_out: Ease,
+    /// A modelled internal thread runs down to a blind hole's bottom (#22616).
+    pub to_bottom: bool,
     pub tip: ThreadTip,
     pub chamfer_angle: String,
     pub chamfer_depth: String,
     pub steep_flank: SteepFlank,
-    /// ISO 965 metric class callout; empty keeps the basic profile.
-    pub tolerance_class: String,
-    /// Per-feature diametral modeling clearance (positive opens a nut or turns down a bolt).
-    pub clearance: String,
-    /// The inner end is a relief groove, with its typed width and depth (empty: the defaults).
-    pub relief: bool,
-    pub relief_width: String,
-    pub relief_depth: String,
 }
 
 impl Default for Options {
@@ -343,15 +310,11 @@ impl Default for Options {
             starts: 1,
             extent: FULL,
             ease_out: Ease::default(),
+            to_bottom: false,
             tip: ThreadTip::default(),
             chamfer_angle: String::new(),
             chamfer_depth: String::new(),
             steep_flank: SteepFlank::default(),
-            tolerance_class: String::new(),
-            clearance: String::new(),
-            relief: false,
-            relief_width: String::new(),
-            relief_depth: String::new(),
         }
     }
 }
@@ -360,7 +323,7 @@ impl Options {
     /// Does the thread start at one end of the face (a length or an Up To extent, a runout or a
     /// tip)? Then the end to start from can be picked.
     pub fn starts_at_an_end(&self) -> bool {
-        self.extent != FULL || self.ease_out.fade || self.relief || self.tip != ThreadTip::None
+        self.extent != FULL || self.ease_out.fade || self.tip != ThreadTip::None
     }
 }
 
@@ -371,7 +334,7 @@ fn is_buttress(form: ThreadForm) -> bool {
 /// Sizes in inches are listed by designation, and their pitch is part of it (threads per inch):
 /// the inch forms and the pipe threads, whose nominal sizes are pipe sizes.
 fn inch(form: ThreadForm) -> bool {
-    matches!(form, ThreadForm::Acme | ThreadForm::ButtressAsme) || is_pipe(form)
+    matches!(form, ThreadForm::Unified | ThreadForm::Acme | ThreadForm::ButtressAsme) || is_pipe(form)
 }
 
 /// A pipe thread: one start, turning one way.
@@ -491,28 +454,6 @@ pub(crate) fn rows(
     if !f.sizes().is_empty() {
         size_rows(ui, f, designation, suggested);
     }
-    if f == ThreadForm::Metric {
-        form_row(ui, "ISO 965 tolerance class", |ui| {
-            let mut selected = match o.tolerance_class.as_str() {
-                "" => 0,
-                "6H/6g" => 1,
-                class => TOLERANCE_CLASSES.iter().position(|item| *item == class).unwrap_or(0),
-            };
-            let before = selected;
-            combo(ui, "thread_tolerance_class", TOLERANCE_CLASSES, &mut selected);
-            ui.label("ⓘ").on_hover_text(solidcraft_ui_text::tr("thread.tolerance_class_help"));
-            if selected != before {
-                o.tolerance_class = match TOLERANCE_CLASSES.get(selected).copied().unwrap_or("Basic profile") {
-                    "Basic profile" => String::new(),
-                    "6H/6g (general purpose)" => "6H/6g".into(),
-                    other => other.into(),
-                };
-            }
-        });
-    }
-    if *modeled {
-        enter |= hint_row(ui, "Extra clearance (diametral)", &mut o.clearance, tr("thread.clearance_help"));
-    }
     let hint = solidcraft_ui_text::format("thread.fits_the_face", &[("example", &example(f))]);
     let (submitted, changed) = text_row(ui, "Designation", designation, &hint);
     enter |= submitted;
@@ -549,8 +490,8 @@ pub(crate) fn rows(
     }
 
     crate::ui_kit::section(ui, "thread_ends", "Ends", true, |ui| {
-        // The start, a free end: plain or chamfered. A thread saved chamfered at both ends
-        // keeps that.
+        // The start, a free end: plain or chamfered; and with it chamfered, every other free end
+        // the thread reaches too (a stud's two ends, ISO 4753), the command's `tip: both`.
         let mut chamfered = usize::from(o.tip != ThreadTip::None);
         choice_row(ui, "Start", "thread_start", &mut chamfered, STARTS_AT);
         o.tip = match (chamfered, o.tip) {
@@ -559,34 +500,21 @@ pub(crate) fn rows(
             (_, kept) => kept,
         };
         if o.tip != ThreadTip::None {
+            let mut both = o.tip == ThreadTip::Both;
+            crate::ui_kit::checkbox_grid(ui, &mut [("Chamfer both ends", &mut both)], 2);
+            o.tip = if both { ThreadTip::Both } else { ThreadTip::Start };
             enter |= hint_row(ui, "Chamfer Angle", &mut o.chamfer_angle, tr("ui.iso_4753"));
             // ISO 4753's depth is for ISO metric threads; the other forms give theirs.
             let depth = if f == ThreadForm::Metric { "ui.iso_4753" } else { "thread.chamfer_depth_needed" };
             enter |= hint_row(ui, "Chamfer Depth", &mut o.chamfer_depth, tr(depth));
         }
-        enter |= thread_end_rows(ui, o);
+        enter |= end_rows(ui, &mut o.ease_out);
+        // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
+        if *modeled && !o.ease_out.fade {
+            crate::ui_kit::checkbox_grid(ui, &mut [("Run to the hole's bottom", &mut o.to_bottom)], 2);
+        }
     });
     (enter, reset)
-}
-
-/// The inner end of a Thread feature: square, a fade over its length, or a relief groove.
-fn thread_end_rows(ui: &mut egui::Ui, o: &mut Options) -> bool {
-    let mut end = if o.relief { 2 } else { usize::from(o.ease_out.fade) };
-    choice_row(ui, "End", "thread_end", &mut end, THREAD_ENDS_AT);
-    o.ease_out.fade = end == 1;
-    o.relief = end == 2;
-    match end {
-        1 => {
-            let hint = if o.ease_out.short { tr("thread.fade_short") } else { tr("thread.fade_standard") };
-            hint_row(ui, "Fade Length", &mut o.ease_out.length, hint)
-        }
-        2 => {
-            let width = hint_row(ui, "Relief Width", &mut o.relief_width, tr("thread.relief_width_help"));
-            let depth = hint_row(ui, "Relief Depth", &mut o.relief_depth, tr("thread.relief_depth_help"));
-            width | depth
-        }
-        _ => false,
-    }
 }
 
 /// The inner end of a modelled thread (a thread's, or a tapped hole's towards its bottom):
@@ -605,14 +533,42 @@ pub(crate) fn end_rows(ui: &mut egui::Ui, ease: &mut Ease) -> bool {
 /// The Size choice of a form with a size table, and the Pitch choice of the metric ones (an
 /// inch designation names its threads per inch).
 fn size_rows(ui: &mut egui::Ui, f: ThreadForm, designation: &mut String, suggested: &mut Option<String>) {
+    if f == ThreadForm::Unified {
+        let mut labels = f.designations();
+        if !designation.trim().is_empty() && !labels.iter().any(|s| s == designation) {
+            labels.push(designation.clone());
+        }
+        let mut selected = labels.iter().position(|s| s == designation).unwrap_or(labels.len());
+        let before = selected;
+        if selected == labels.len() {
+            labels.push("Select size".into());
+        }
+        form_row(ui, "Size", |ui| {
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            combo(ui, "thread_diameter", &labels, &mut selected);
+        });
+        if selected != before
+            && let Some(label) = labels.get(selected)
+        {
+            *designation = label.clone();
+            *suggested = None;
+        }
+        return;
+    }
     let table = f.sizes();
     let current = parse(f, designation);
     // ISO 7-1 writes the internal taper thread Rc: a size picked for a hole the dialog sized Rc
     // stays Rc.
     let internal = f == ThreadForm::Bspt && ThreadForm::pipe_internal(designation);
+    // An authored ISO metric tolerance class (`M8-6g`) stays when the size or pitch changes.
+    let class = f.tolerance_class(designation).map(str::to_owned);
     let designation_of = |f: ThreadForm, d: f64, p: f64| {
         let name = designation_of(f, d, p);
-        if internal { name.replacen("R ", "Rc ", 1) } else { name }
+        let name = if internal { name.replacen("R ", "Rc ", 1) } else { name };
+        match &class {
+            Some(class) => format!("{name}-{class}"),
+            None => name,
+        }
     };
     let mut diameters: Vec<f64> = table.iter().map(|(d, _)| *d).collect();
     if let Some((d, _)) = current
@@ -681,7 +637,7 @@ pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Op
 
 /// Put the options into the command's parameters. Defaults are left out, so a thread without
 /// them means what it always did.
-pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[SelInput], modeled: bool) {
+pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[SelInput]) {
     if o.form != ThreadForm::Metric {
         p["form"] = json!(o.form.name());
     }
@@ -710,10 +666,8 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     if let Some(e) = o.ease_out.param() {
         p["ease_out"] = e;
     }
-    if o.relief && modeled {
-        let mut r = json!({});
-        put(&mut r, &[("width", o.relief_width.as_str()), ("depth", o.relief_depth.as_str())]);
-        p["relief"] = if r.as_object().is_some_and(|m| m.is_empty()) { json!(true) } else { r };
+    if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
+        p["to_bottom"] = json!(true);
     }
     if o.tip != ThreadTip::None {
         p["tip"] = json!(o.tip);
@@ -721,12 +675,6 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     }
     if is_buttress(o.form) && o.steep_flank != SteepFlank::default() {
         p["steep_flank"] = json!(o.steep_flank);
-    }
-    if o.form == ThreadForm::Metric && !o.tolerance_class.is_empty() {
-        p["tolerance_class"] = json!(o.tolerance_class);
-    }
-    if modeled {
-        put(p, &[("clearance", o.clearance.as_str())]);
     }
 }
 
@@ -785,13 +733,11 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         hand,
         starts,
         ease_out,
+        to_bottom,
         tip,
         chamfer_angle,
         chamfer_depth,
         steep_flank,
-        tolerance_class,
-        clearance,
-        relief,
         // Kept by the edit itself (`timeline.redefine`), not a dialog option.
         old_auto_size: _,
         additional_faces,
@@ -817,15 +763,11 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
             FULL
         },
         ease_out: Ease::of(ease_out),
+        to_bottom: *to_bottom,
         tip: *tip,
         chamfer_angle: chamfer_angle.as_ref().map(expr).unwrap_or_default(),
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),
         steep_flank: *steep_flank,
-        tolerance_class: tolerance_class.clone().unwrap_or_default(),
-        clearance: clearance.as_ref().map(expr).unwrap_or_default(),
-        relief: relief.is_some(),
-        relief_width: relief.as_ref().and_then(|r| r.width.as_ref()).map(expr).unwrap_or_default(),
-        relief_depth: relief.as_ref().and_then(|r| r.depth.as_ref()).map(expr).unwrap_or_default(),
     };
     let refill = |slot: usize, saved| {
         let target = kind.thread_target_body(slot);
@@ -916,7 +858,7 @@ mod contribution_tests {
     fn custom_hole_widget() -> crate::scenario::Harness {
         let (app, dialog) = hole();
         let mut h = crate::scenario::Harness::new();
-        h.app = app;
+        *h.app = app;
         h.app.dialog = Some(dialog);
         h.frames(3);
         h.step(&json!({"click":{"handle":"dialog:Hole Tap Type"}})).unwrap();
@@ -999,7 +941,7 @@ mod contribution_tests {
     fn a_tapped_hole_is_modelled_with_the_threads_end() {
         let (app, dialog) = hole();
         let mut h = crate::scenario::Harness::new();
-        h.app = app;
+        *h.app = app;
         h.app.dialog = Some(dialog);
         h.frames(3);
         for handle in ["dialog:Hole Tap Type", "dialog:Hole Tap Type:Tapped"] {
@@ -1032,7 +974,7 @@ mod contribution_tests {
     fn a_tapped_holes_drill_is_the_tap_makers_or_one_within_its_range() {
         let (app, dialog) = hole();
         let mut h = crate::scenario::Harness::new();
-        h.app = app;
+        *h.app = app;
         h.app.dialog = Some(dialog);
         h.frames(3);
         for handle in ["dialog:Hole Tap Type", "dialog:Hole Tap Type:Tapped"] {
@@ -1075,7 +1017,7 @@ mod contribution_tests {
     fn manual_designation_keeps_keyboard_focus_when_custom_fields_appear() {
         let (app, dialog) = hole();
         let mut h = crate::scenario::Harness::new();
-        h.app = app;
+        *h.app = app;
         h.app.dialog = Some(dialog);
         h.frames(3);
         h.step(&json!({"click":{"handle":"dialog:Hole Tap Type"}})).unwrap();
@@ -1264,7 +1206,7 @@ mod contribution_tests {
     }
 
     #[test]
-    fn expanded_catalogue_rejects_external_taper_holes_and_nonmetric_thread_features() {
+    fn expanded_catalogue_rejects_external_taper_holes_and_mismatched_thread_forms() {
         let (mut app, _) = hole();
         let before = app.session.doc.to_json();
         for name in ["R1/4", "1/4-20 UNF"] {
@@ -1273,7 +1215,7 @@ mod contribution_tests {
         }
         app.run("solid.hole", json!({"position":[10,10,10],"thread":"M8"})).unwrap();
         let before = app.session.doc.to_json();
-        for designation in ["1/4-20 UNC", "G 1/4", "Rp 1/4"] {
+        for designation in ["G 1/4", "Rp 1/4"] {
             for modeled in [false, true] {
                 assert!(app.run("solid.thread", json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled})).is_err());
                 assert_eq!(app.session.doc.to_json(), before);
@@ -1291,7 +1233,7 @@ mod contribution_tests {
         let reopened = Session::new(Document::from_json(&app.session.doc.to_json()).unwrap());
         // The thread is metric (the M8 it was made as): a unified designation is not one of its.
         let error = reopened.model.results.last().unwrap().error.clone().unwrap();
-        assert!(error.contains("unknown metric thread `1/4-20 UNC`"), "{error}");
+        assert!(error.contains("`1/4-20 UNC` is a unified designation, not metric"), "{error}");
     }
 
     #[test]
