@@ -1095,7 +1095,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
             icon: first_item.icon.clone(),
             plugin_id: if split { plugin.id.clone() } else { String::new() },
             split_name: if split { plugin.name.clone() } else { String::new() },
-            entries: if split { loose.into_iter().map(|(_, item)| item).collect() } else { Vec::new() },
+            entries: loose.into_iter().map(|(_, item)| item).collect(),
         });
     }
     buttons
@@ -3256,7 +3256,7 @@ fn body(
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (idx, tab_name) in tabs.iter().enumerate() {
-                        if ui.selectable_label(dialog.active_tab == idx, tab_name).clicked() {
+                        if ui_kit::choice_chip(ui, &format!("plugin-dialog-tab-{idx}"), tab_name, dialog.active_tab == idx).clicked() {
                             dialog.active_tab = idx;
                         }
                     }

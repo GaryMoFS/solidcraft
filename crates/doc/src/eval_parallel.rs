@@ -721,6 +721,7 @@ mod tests {
                     major_diameter: 6.0,
                     radius: 3.0,
                     pitch: 1.0,
+                    design_root: false,
                     internal: true,
                     axis_point: Vec3::new(55.0, 5.0, 0.0),
                     axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),

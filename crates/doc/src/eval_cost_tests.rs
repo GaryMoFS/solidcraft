@@ -898,6 +898,7 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
         major_diameter: 8.0,
         radius: 4.0,
         pitch: 1.25,
+        design_root: false,
         internal: true,
         axis_point: Vec3::new(65.0, 5.0, 0.0),
         axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),

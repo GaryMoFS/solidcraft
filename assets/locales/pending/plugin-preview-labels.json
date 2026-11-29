@@ -1,0 +1,34 @@
+{
+  "en": {
+    "plugin.update_preview": "Update Preview",
+    "plugin.computing_preview": "Computing preview..."
+  },
+  "de": {
+    "plugin.update_preview": "Vorschau aktualisieren",
+    "plugin.computing_preview": "Vorschau wird berechnet..."
+  },
+  "ko": {
+    "plugin.update_preview": "미리보기 업데이트",
+    "plugin.computing_preview": "미리보기 계산 중..."
+  },
+  "ja": {
+    "plugin.update_preview": "プレビューを更新",
+    "plugin.computing_preview": "プレビューを計算中..."
+  },
+  "zh": {
+    "plugin.update_preview": "更新预览",
+    "plugin.computing_preview": "正在计算预览..."
+  },
+  "ar": {
+    "plugin.update_preview": "تحديث المعاينة",
+    "plugin.computing_preview": "جارٍ حساب المعاينة..."
+  },
+  "he": {
+    "plugin.update_preview": "עדכון תצוגה מקדימה",
+    "plugin.computing_preview": "מחשב תצוגה מקדימה..."
+  },
+  "vi": {
+    "plugin.update_preview": "Cập nhật xem trước",
+    "plugin.computing_preview": "Đang tính toán xem trước..."
+  }
+}

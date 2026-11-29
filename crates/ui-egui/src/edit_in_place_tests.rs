@@ -483,26 +483,14 @@ fn finish_editing_stays_reachable_with_plugins_at_every_window_width() {
             let exit = crate::scenario::rect_of("panel:MODEL:FINISH EDITING").expect("Finish Editing stays on the ribbon");
             let button = crate::scenario::rect_of("button:component.finish_edit").expect("Finish Edit stays reachable");
             assert!(exit.contains_rect(button), "width {width}, plugin enabled {enabled}: {exit:?}, {button:?}");
-            let plugins = crate::scenario::rect_of("panel:MODEL:PLUGINS");
-            if enabled && width >= 1000 {
-                assert!(plugins.is_some(), "the enabled plugin is on the wide ribbon");
-            } else if !enabled {
-                assert!(plugins.is_none(), "a disabled plugin has no ribbon group");
-            }
-            if let Some(plugins) = plugins {
-                assert!(plugins.right() < exit.left(), "Plugins must precede Finish Editing at width {width}");
-            }
+            // Plugins have their own ribbon tab here, so the Model tab never carries a Plugins group
+            // to crowd Finish Editing, enabled or not.
+            assert!(crate::scenario::rect_of("panel:MODEL:PLUGINS").is_none(), "no Plugins group on the Model tab at width {width}");
         }
     }
-    // The reordered group still opens its own menu, and Finish Edit still leaves the part.
+    // Finish Edit still leaves the part with a plugin installed.
     h.call("ui.resize", json!({"width":1600, "height":720}));
     h.frames(3);
-    let listed = h.app.plugin_menu.listed.clone();
-    h.step(&json!({"click":{"handle":"panel:MODEL:PLUGINS"}})).unwrap();
-    assert!(h.app.plugin_menu.open, "the Plugins label opens the plugin menu after reordering");
-    h.step(&json!({"key":"Escape"})).unwrap();
-    // Opening the menu rereads installed packages; keep this test's synthetic plugin.
-    h.app.plugin_menu.listed = listed;
     h.call("ui.resize", json!({"width":700, "height":720}));
     h.frames(3);
     h.step(&json!({"click":{"handle":"button:component.finish_edit"}})).unwrap();

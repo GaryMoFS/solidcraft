@@ -54,6 +54,7 @@ impl ThreadInfo {
                 form: _,
                 hand: _,
                 starts: _,
+                design_root: _,
             } = t;
             [*major_diameter, *radius, *pitch, axis_point.x, axis_point.y, axis_point.z, axis.x, axis.y, axis.z, *start, *end]
         };
@@ -64,6 +65,7 @@ impl ThreadInfo {
             && self.form == other.form
             && self.hand == other.hand
             && self.starts == other.starts
+            && self.design_root == other.design_root
             && numbers(self).iter().zip(numbers(other).iter()).all(|(x, y)| x.to_bits() == y.to_bits())
     }
 }

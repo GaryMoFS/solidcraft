@@ -2186,20 +2186,21 @@ fn grouped_entries_with_saved_individual_ribbon_pins_keep_their_own_button() {
 }
 
 #[test]
-fn multiple_entries_without_ribbon_groups_keep_the_original_buttons() {
+fn multiple_entries_without_ribbon_groups_collapse_into_one_split_button_per_plugin() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     let mut plugin = grouped_gears();
     plugin.ribbon_groups.clear();
     app.plugin_menu.listed = vec![plugin];
     let buttons = ribbon_buttons(&app);
+    assert_eq!(buttons.len(), 1, "one split dropdown button for the plugin");
+    assert_eq!(buttons[0].plugin_id, "gears");
     assert_eq!(
-        buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+        buttons[0].entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
         ["plugin_entry:gears:spur", "plugin_entry:gears:bevel", "plugin_entry:gears:inspect"]
     );
-    assert_eq!(buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Spur Gear", "Bevel Gear", "inspect"]);
-    assert!(buttons.iter().all(|b| b.icon == "prefs_plugins"));
-    choose_ribbon(&mut app, &buttons[1].id);
-    assert_eq!(app.plugin_menu.dialog().unwrap().entry, "bevel", "the original button still opens its entry directly");
+    assert_eq!(buttons[0].entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Spur Gear", "Bevel Gear", "inspect"]);
+    assert!(choose_ribbon(&mut app, &buttons[0].entries[1].id));
+    assert_eq!(app.plugin_menu.dialog().unwrap().entry, "bevel", "a dropdown entry opens its own dialog");
 }
 
 #[test]
@@ -2208,7 +2209,7 @@ fn ribbon_group_button_and_arrow_open_the_dropdown_and_selection_opens_the_entry
     h.call("ui.resize", json!({"width":2400.0,"height":900.0}));
     h.app.home.open = false;
     h.app.preferences.ribbon_tabs_only = false;
-    h.app.ui.tab = "MODEL".into();
+    h.app.ui.tab = "PLUGINS".into();
     h.app.plugin_menu.listed = vec![grouped_gears()];
     h.app.plugin_menu.loaded = true;
     h.frames(3);
@@ -3571,7 +3572,7 @@ mod native {
         let line = solidcraft_ui_text::format("ui.plugin_dialog_preview_failed", &[("error", &error)]);
         let shown = solidcraft_ui_registry::rect_of(&format!("dialog:status:{line}")).expect("the dialog shows the preview's error");
         // Above the Preview box, which comes after the fields.
-        let preview_box = h.widget("Preview").expect("the Preview box");
+        let preview_box = h.widget("Auto preview").expect("the Preview box");
         assert!(f64::from(shown.center().y) < preview_box[1], "the error is above the fields and the Preview box: {shown:?} vs {preview_box:?}");
         // Preview off: no error is shown.
         h.app.plugin_menu.dialogs[0].preview = false;
