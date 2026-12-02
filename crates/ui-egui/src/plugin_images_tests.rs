@@ -266,7 +266,11 @@ fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallba
         command.kind = solidcraft_engine::plugin::EntryKind::Command;
         assert_eq!(command_icon(plugin, &command), *icon, "the same resolver handles both entry kinds");
     }
-    assert_eq!(ribbon_buttons(&h.app).iter().map(|b| b.icon.as_str()).collect::<Vec<_>>(), expected);
+    assert_eq!(
+        ribbon_buttons(&h.app).iter().flat_map(|b| b.entries.iter().map(|e| e.icon.as_str())).collect::<Vec<_>>(),
+        expected,
+        "the plugin's one ribbon button lists every command with its icon"
+    );
     let plugin_rows = rows(&h.app);
     let menu_node = &plugin_rows[3];
     assert!(!menu_node.children.is_empty(), "one submenu for these importer entries");

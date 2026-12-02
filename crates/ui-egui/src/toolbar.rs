@@ -1856,7 +1856,6 @@ impl RibbonPanels {
                         } else {
                             None
                         },
-                        }),
                         app_paints: false,
                         covers: &[],
                     };
