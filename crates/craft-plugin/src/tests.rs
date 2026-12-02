@@ -731,16 +731,16 @@ fn larger_manifests_fit_without_removing_input_descriptions() {
 #[test]
 fn call_and_deadline_requests_are_host_policy() {
     let mut value = manifest();
-    value["runtime"]["limits"] = json!({"fuel":1000000,"memory_mib":64,"host_calls":300,"deadline_ms":400000});
+    value["runtime"]["limits"] = json!({"fuel":1000000,"memory_mib":64,"host_calls":300,"deadline_ms":80000});
     let requested = parse(&value).unwrap().runtime.unwrap().limits;
-    assert_eq!((requested.host_calls, requested.deadline_ms), (300, 400000));
+    assert_eq!((requested.host_calls, requested.deadline_ms), (300, 80000));
     let defaults = HostLimits::default();
-    assert_eq!((defaults.max_host_calls, defaults.max_deadline_ms), (256, 300000));
+    assert_eq!((defaults.max_host_calls, defaults.max_deadline_ms), (256, 30000));
     assert_eq!(parse(&manifest()).unwrap().runtime.unwrap().limits.host_calls, 256);
     assert_eq!(defaults.check(&requested), Err(HostError::OverCeiling { limit: "host_calls".into(), requested: 300, allowed: 256 }));
     let raised_calls = HostLimits { max_host_calls: 300, ..defaults };
-    assert_eq!(raised_calls.check(&requested), Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: 400000, allowed: 300000 }));
-    assert!(HostLimits { max_deadline_ms: 400000, ..raised_calls }.check(&requested).is_ok());
+    assert_eq!(raised_calls.check(&requested), Err(HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
+    assert!(HostLimits { max_deadline_ms: 80000, ..raised_calls }.check(&requested).is_ok());
     // Importers keep their existing native-import count and ten-minute ceiling.
     assert!(defaults.check_importer(&Limits { deadline_ms: 600000, host_calls: 1 << 20, ..Limits::default() }).is_ok());
     assert_eq!(
@@ -1008,6 +1008,59 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     future["runtime"]["ui"]["ui_version"] = json!(2);
     future["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"future-widget":{"unfamiliar":"data"}});
     assert!(matches!(parse(&future).unwrap().runtime.unwrap().ui.unwrap().panels[0].layout.nodes[0].widget, ui::Widget::Unknown));
+}
+
+#[test]
+fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
+    let mut valid = panel_manifest();
+    valid["runtime"]["ui"]["ui_version"] = json!(2);
+    valid["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls": {"root":
+        {"control": "column", "id": "main", "children": [
+            {"control": "button", "id": "go", "label": "Make", "on_press": "make"},
+            {"control": "slider", "id": "depth", "label": "Depth", "value": {"bind": "/depth"}, "on_change": "make"}
+        ]}
+    }});
+    let parsed = parse(&valid).unwrap();
+    let declarations = parsed.runtime.as_ref().unwrap().ui.as_ref().unwrap();
+    let press = ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Press, path: "go".into(), row: None, value: None };
+    assert_eq!(declarations.action_command("sample", 0, &press).unwrap(), "sample.make");
+    let change = ui::UiEvent { event: ui::EventKind::Change, path: "depth".into(), value: Some(ui::UiValue::Number(3.0)), ..press.clone() };
+    assert_eq!(declarations.action_command("sample", 0, &change).unwrap(), "sample.make");
+    // The entry comes from the declared tree: a node without that event, or no such node, has none.
+    for event in [ui::UiEvent { event: ui::EventKind::Change, ..press.clone() }, ui::UiEvent { path: "main".into(), ..press.clone() }] {
+        assert!(declarations.action_command("sample", 0, &event).is_err(), "{event:?}");
+    }
+    let root = |tree: Value| {
+        let mut value = valid.clone();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"] = tree;
+        value
+    };
+    for refused in [
+        json!({"control": "button", "id": "go", "label": "Make", "on_press": "undeclared"}),
+        json!({"control": "column", "id": "a", "children": [{"control": "label", "id": "a", "text": "twice"}]}),
+        json!({"control": "button", "id": "Not_An_Id", "label": "Make"}),
+        json!({"control": "button", "label": "Make"}),
+        json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
+        json!({"control": "label", "id": "a", "Text": "x"}),
+        json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!("not a node"),
+    ] {
+        assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
+    for level in 0..ui::CONTROLS_MAX_DEPTH {
+        deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
+    }
+    assert!(matches!(parse(&root(deep)), Err(HostError::LimitExceeded { .. })));
+    let many: Vec<Value> = (0..ui::MAX_WIDGETS).map(|index| json!({"control": "label", "id": format!("l{index}"), "text": "x"})).collect();
+    assert!(matches!(parse(&root(json!({"control": "column", "id": "all", "children": many}))), Err(HostError::LimitExceeded { .. })));
+    let mut two = valid.clone();
+    let tree = two["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0].clone();
+    two["runtime"]["ui"]["panels"][0]["layout"] = json!({"root": 0, "nodes": [{"widget": {"group": [1, 2]}}, tree.clone(), tree]});
+    assert!(parse(&two).is_err(), "one controls tree per panel");
+    let mut old = valid.clone();
+    old["runtime"]["ui"]["ui_version"] = json!(1);
+    assert!(parse(&old).is_err(), "a controls panel needs ui_version 2");
 }
 
 #[test]
@@ -1521,6 +1574,25 @@ fn a_command_may_be_a_long_job_and_an_importer_may_not() {
     let mut importing = importer();
     importing["runtime"]["entries"][0]["job"] = json!(true);
     assert!(matches!(parse(&importing), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(".job")));
+}
+
+#[test]
+fn export_output_defaults_to_file_and_only_exporters_may_return_files() {
+    let mut value = exporter();
+    let entry = |v: &Value| parse(v).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(serde_json::to_value(entry(&value)).unwrap()["output"], "file");
+    for output in ["file", "files"] {
+        value["runtime"]["entries"][0]["output"] = json!(output);
+        assert_eq!(serde_json::to_value(entry(&value)).unwrap()["output"], output);
+    }
+    value["runtime"]["entries"][0]["output"] = json!("folder");
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
+    let mut command = manifest();
+    command["runtime"]["entries"] = json!([{"name":"make"}]);
+    for mut other in [command, importer()] {
+        other["runtime"]["entries"][0]["output"] = json!("files");
+        assert!(matches!(parse(&other), Err(HostError::InvalidManifest { .. })));
+    }
 }
 
 #[test]

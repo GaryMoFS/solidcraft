@@ -28,13 +28,17 @@ pub struct ThreadInfo {
     pub hand: ThreadHand,
     #[serde(default = "crate::thread_forms::one_start")]
     pub starts: u32,
-    /// A modelled external metric thread cut to ISO 724's design root (17H/24), not the basic
-    /// profile's 5H/8: a thread given a tolerance class or a clearance.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub design_root: bool,
 }
 
 impl ThreadInfo {
+    /// This record carried by a rigid motion `m` of its body (a plain move): its axis moved with the
+    /// body, everything else kept. None when `m` does not give a finite axis.
+    pub(crate) fn moved(&self, m: &crate::Mat) -> Option<ThreadInfo> {
+        let axis = crate::apply_vector(m, *self.axis).unit()?;
+        let axis_point = crate::apply_point(m, self.axis_point);
+        axis_point.is_finite().then(|| ThreadInfo { axis_point, axis, ..self.clone() })
+    }
+
     /// Whether two cosmetic thread markings agree on every field, bit for bit (distinguishing
     /// `0.0` from `-0.0`). Every field is destructured so a new one cannot be left out.
     pub(crate) fn same_bits(&self, other: &Self) -> bool {
@@ -54,7 +58,6 @@ impl ThreadInfo {
                 form: _,
                 hand: _,
                 starts: _,
-                design_root: _,
             } = t;
             [*major_diameter, *radius, *pitch, axis_point.x, axis_point.y, axis_point.z, axis.x, axis.y, axis.z, *start, *end]
         };
@@ -65,7 +68,6 @@ impl ThreadInfo {
             && self.form == other.form
             && self.hand == other.hand
             && self.starts == other.starts
-            && self.design_root == other.design_root
             && numbers(self).iter().zip(numbers(other).iter()).all(|(x, y)| x.to_bits() == y.to_bits())
     }
 }
@@ -98,6 +100,12 @@ pub fn suggested_thread_in(st: &ModelState, p: Vec3, form: ThreadForm) -> Result
     thread_on(st, 0, p, &ThreadAsk { form: Some(form), ..Default::default() }).map(|t| t.info.designation)
 }
 
+/// Why a Thread's `offset` below zero is refused, by the command (a typed value) and by evaluation
+/// (an expression whose parameters made it negative) alike.
+pub const THREAD_OFFSET_NEGATIVE: &str = "a thread's offset must be 0 or more: it is how far from the end it starts at (`from`) the thread starts";
+/// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
+pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
+
 /// How far a thread runs along its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Extent {
@@ -126,6 +134,9 @@ pub(super) struct ThreadAsk<'a> {
     pub extent: Extent,
     /// A point near the end of the face the thread starts at.
     pub from: Option<Vec3>,
+    /// How far in from that end the thread starts (mm, 0 or more; 0: at the end). The extent is
+    /// measured from there.
+    pub offset: f64,
     /// A modelled thread needs to know how each of its ends meets the face's ends.
     pub modeled: bool,
     /// The runout at the end away from where the thread starts, as (mm, pitches): its length
@@ -140,13 +151,6 @@ pub(super) struct ThreadAsk<'a> {
     /// A design saved before holes were sized by their nominal diameter: with no designation, a
     /// hole is matched by its tap drill alone ([`ThreadForm::fit_with`]), so it keeps its size.
     pub old_auto_size: bool,
-    /// Positive diametral allowance: opens an internal thread or turns down an external one.
-    pub clearance: f64,
-    /// A relief groove at the inner end: (width, radial depth past the root), each `None` for
-    /// its default (1.5 P, 0.1 P).
-    pub relief: Option<(Option<f64>, Option<f64>)>,
-    /// Cut an external metric thread to ISO 724's design root (a thread made to a fit).
-    pub design_root: bool,
 }
 
 /// How one end of a thread's length meets its face.
@@ -181,14 +185,9 @@ pub(super) struct ThreadOn {
     /// A modelled internal thread in a hole wider than it needs: the radius the bore is narrowed
     /// to (the thread's minor radius) before the groove is cut, with the hole's own radius.
     narrow: Option<f64>,
-    clearance: f64,
-    /// The relief groove at the inner end, if one was asked for.
-    relief: Option<Relief>,
     /// A shoulder keeps the square stop because the kernel couldn't check whether it stays beyond
     /// the face's end.
     shoulder_unchecked: bool,
-    /// The end the thread starts from was picked (`from`), not left to the default.
-    picked: bool,
 }
 
 /// The free-end test of a face's two ends (`side` 0 at its start, 1 at its end), each made
@@ -246,21 +245,6 @@ impl FaceEnds<'_> {
     }
 }
 
-/// A relief groove resolved on its face.
-#[derive(Clone, Copy, Debug)]
-struct Relief {
-    /// Its span along the axis.
-    lo: f64,
-    hi: f64,
-    /// Its radial depth past the thread's root.
-    depth: f64,
-    /// The inner end (0: the axis' low end, 1: its high end) and where the thread's groove stops
-    /// there when it stops partway along the face: inside the relief, so its square stop is cut
-    /// away with it.
-    side: usize,
-    stop: f64,
-}
-
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     thread_on_in(st, feature, None, p, ask)
@@ -271,18 +255,6 @@ pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk)
 /// coordinates, so two parts built alike (two screws of one size) each have a face at the same
 /// point, and without this the second part's thread went on the first part's body.
 pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
-    if !(ask.clearance >= 0.0 && ask.clearance.is_finite()) {
-        return Err(DocError::Invalid("thread modeling clearance must be finite and non-negative".into()));
-    }
-    if ask.clearance > 0.0 && !ask.modeled {
-        return Err(DocError::Invalid("thread modeling clearance requires a modeled thread".into()));
-    }
-    if ask.relief.is_some() && !ask.modeled {
-        return Err(DocError::Invalid("a relief groove is cut only on a modelled thread".into()));
-    }
-    if ask.relief.is_some() && (ask.ease_out.0 > 0.0 || ask.ease_out.1 > 0.0) {
-        return Err(DocError::Invalid("a thread's inner end takes a relief groove or a runout (fade), not both".into()));
-    }
     // The component's own bodies are searched first; the others only when none of its own has
     // a face there (each body searched is tessellated).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
@@ -310,11 +282,20 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         })
         .ok_or_else(|| DocError::Invalid("no cylindrical face there to thread".into()))?;
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
+    // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
+    // along all of them, as it does when it was made before the cut (#23507), and a pick on any
+    // piece is the same thread. A tapped hole lists its wall's pieces itself (#13505).
+    let joined = if ask.tapped { None } else { pieces_span(&mb.body, &cyl) };
+    let cyl = match joined {
+        Some((start, end)) => kernel::CylinderFace { start, end, ..cyl },
+        None => cyl,
+    };
     let dia = cyl.radius * 2.0;
     let form = match (ask.form, ask.designation.and_then(ThreadForm::of_designation)) {
         // Saved Threads without a form predate Unified support and must keep their metric
         // interpretation. Commands store Unified explicitly; tapped holes have their own catalogue.
-        (None, Some(ThreadForm::Unified)) if !ask.tapped => ThreadForm::Metric,
+        // The same holds for a custom designation, which commands store with its form.
+        (None, Some(ThreadForm::Unified | ThreadForm::Custom)) if !ask.tapped => ThreadForm::Metric,
         (Some(f), _) | (None, Some(f)) => f,
         (None, None) => ThreadForm::Metric,
     };
@@ -338,7 +319,9 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         (None, Some(s)) => form.parse(s, starts).map_err(DocError::Invalid)?,
         (None, None) => {
             let (d, p) = form.fit_with(dia, cyl.internal, ask.old_auto_size).ok_or_else(|| {
-                DocError::Invalid(if form.sizes().is_empty() {
+                DocError::Invalid(if form == ThreadForm::Custom {
+                    "custom threads have no size table: give the designation (C10x1.5x90)".to_string()
+                } else if form.sizes().is_empty() {
                     format!("{} threads have no size table: give the designation ({})", form.name(), form.format(50.8, 25.4 / 8.0, 25.4 / 8.0))
                 } else {
                     format!("no {} thread fits a {dia:.2} mm cylinder", form.name())
@@ -386,6 +369,14 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         // fractional sizes absent from the catalogue. The parser has validated this callout.
         designation = given.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
     }
+    // A custom thread's angle is in its designation alone: it keeps the text as written (its
+    // spaces gone, its leading C upright), which the parser has validated.
+    if form == ThreadForm::Custom
+        && let Some(given) = ask.designation
+    {
+        let text: String = given.split_whitespace().collect();
+        designation = text.strip_prefix('c').map_or_else(|| text.clone(), |rest| format!("C{rest}"));
+    }
     // An ISO metric tolerance class (ISO 965-1) is kept in the callout as written, after the
     // size's own designation; the size, and so the groove and the fit, are the size's alone.
     let size_designation = designation.clone();
@@ -397,12 +388,15 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         form.check_class(given, cyl.internal).map_err(DocError::Invalid)?;
         designation = format!("{designation}-{class}");
     }
-    let minor = 2.0 * form.groove(major, pitch, true).crest_r;
+    let groove = |internal: bool| form.groove_of(&designation, major, pitch, internal).map_err(DocError::Invalid);
+    let minor = 2.0 * groove(true)?.crest_r;
     let fits = if let Some(t) = tapped.as_ref().filter(|t| t.family != crate::TappedThreadFamily::Metric) {
         // The hole drilled for it, without borrowing an ISO minor-diameter rule.
         cyl.internal && (t.tap_drill - dia).abs() < 0.15 * major
     } else if cyl.internal {
-        (minor - dia).abs() < 0.2 * major || (form.drill(major, pitch) - dia).abs() < 0.15 * major || (major - dia).abs() < 0.15 * major
+        (minor - dia).abs() < 0.2 * major
+            || (form.drill_of(&designation, major, pitch).map_err(DocError::Invalid)? - dia).abs() < 0.15 * major
+            || (major - dia).abs() < 0.15 * major
     } else {
         (major - dia).abs() < 0.15 * major
     };
@@ -418,23 +412,50 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     }
     // The radii the groove cuts: from the external thread's minor diameter (a nut's: its minor)
     // to the major (a nut's root), and to the face itself where it lies outside that.
-    let (r_lo, r_hi) = if cyl.internal {
-        let g = form.groove(major, pitch, true);
-        (g.crest_r, g.root_r)
-    } else {
-        (form.groove(major, pitch, false).root_r, major / 2.0)
-    };
+    let g = groove(cyl.internal)?;
+    let (r_lo, r_hi) = if cyl.internal { (g.crest_r, g.root_r) } else { (g.root_r, major / 2.0) };
     let band = (cyl.radius.min(r_lo), cyl.radius.max(r_hi));
-    // As far beyond the face as the groove's section reaches ([`thread_grooves`]).
-    let beyond =
-        if cyl.internal { ((cyl.radius.min(r_lo) - 0.1 * pitch).max(0.0), cyl.radius) } else { (cyl.radius, cyl.radius.max(r_hi) + 0.05 * pitch) };
+    // As far beyond the face as the groove's section reaches ([`thread_grooves`]); a taper
+    // thread's section is its own, with the whole 0.05 P / 0.1 P.
+    let reach = match (form.is_taper(), cyl.internal) {
+        (false, _) => g.reach(pitch),
+        (true, true) => 0.1 * pitch,
+        (true, false) => 0.05 * pitch,
+    };
+    let beyond = if cyl.internal { ((cyl.radius.min(r_lo) - reach).max(0.0), cyl.radius) } else { (cyl.radius, cyl.radius.max(r_hi) + reach) };
     let mut ends = FaceEnds { body: &mb.body, cyl: &cyl, band, beyond, pitch, free: [None; 2] };
     let (lo, hi) = (cyl.start, cyl.end);
     let along = |q: Vec3| (q - cyl.axis_point).dot(cyl.axis);
+    // The offset start: how far in from the end it starts at the thread starts. Only a thread with
+    // an offset changes here: without one, every extent keeps its rule for the end it starts at.
+    let offset = ask.offset;
+    if !(offset >= 0.0 && offset.is_finite()) {
+        return Err(DocError::Invalid(THREAD_OFFSET_NEGATIVE.into()));
+    }
+    let offset_given = offset > 0.0;
+    if offset_given && offset >= hi - lo - pitch * 1e-3 {
+        return Err(DocError::Invalid(format!(
+            "the thread's offset ({} mm) is as long as the face ({} mm) or longer: it leaves nothing to thread",
+            show_mm(offset),
+            show_mm(hi - lo)
+        )));
+    }
+    if offset_given && form.is_taper() {
+        return Err(DocError::Invalid(format!(
+            "a taper pipe thread starts at the {}, where its standard puts its gauge diameter: it takes no offset",
+            if cyl.internal { "hole's mouth" } else { "pipe's end" }
+        )));
+    }
+    let start_of = |side: usize| if side == 0 { lo + offset } else { hi - offset };
     let span = |side: usize, to: f64| -> Result<(f64, f64)> {
-        let (a, b) = if side == 0 { (lo, to.min(hi)) } else { (to.max(lo), hi) };
+        let s = start_of(side);
+        let (a, b) = if side == 0 { (s, to.min(hi)) } else { (to.max(lo), s) };
         if !(b - a > pitch * 1e-3) {
-            return Err(DocError::Invalid("the thread's limit is not along the face from the end it starts at".into()));
+            return Err(DocError::Invalid(if offset_given {
+                "the thread's limit is not along the face past its offset from the end it starts at".into()
+            } else {
+                "the thread's limit is not along the face from the end it starts at".into()
+            }));
         }
         Ok((a, b))
     };
@@ -446,12 +467,29 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         (e, _) => e,
     };
     let (a, b, side) = match extent {
+        Extent::Full if offset_given => {
+            let side = from_side(&mut ends)?;
+            let (a, b) = span(side, if side == 0 { hi } else { lo })?;
+            (a, b, side)
+        }
         Extent::Full => (lo, hi, ask.from.map(|q| usize::from((along(q) - lo).abs() > (hi - along(q)).abs())).unwrap_or(0)),
         Extent::Length(l) => {
             if !(l > 0.0) {
                 return Err(DocError::Invalid("thread length must be positive".into()));
             }
-            if l >= hi - lo - pitch * 1e-3 {
+            if offset_given {
+                // From the offset start; as long as what is left of the face (or longer): to its far end.
+                let side = from_side(&mut ends)?;
+                // A far end within a thousandth of a pitch of the face's end is that end.
+                let to = match side {
+                    0 if start_of(0) + l >= hi - pitch * 1e-3 => hi,
+                    0 => start_of(0) + l,
+                    _ if start_of(1) - l <= lo + pitch * 1e-3 => lo,
+                    _ => start_of(1) - l,
+                };
+                let (a, b) = span(side, to)?;
+                (a, b, side)
+            } else if l >= hi - lo - pitch * 1e-3 {
                 // As long as the face (or longer): it runs the whole face from either end.
                 (lo, hi, ask.from.map(|q| usize::from((along(q) - lo).abs() > (hi - along(q)).abs())).unwrap_or(0))
             } else {
@@ -509,66 +547,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             End::Inside
         })
     };
-    let mut ends = [kind(a, 0)?, kind(b, 1)?];
-    let relief = match ask.relief {
-        None => None,
-        Some((width, depth)) => {
-            if form.is_taper() {
-                return Err(DocError::Invalid("a taper pipe thread takes no relief groove".into()));
-            }
-            // The inner end, away from where the thread starts. A thread over the whole face
-            // starts from either end: its inner end is the one that isn't free (a shoulder, a
-            // hole's bottom), else the one away from the end picked.
-            let whole = (a - lo).abs() < pitch * 1e-3 && (hi - b).abs() < pitch * 1e-3;
-            let inner = match (whole, ends[0] == End::Free, ends[1] == End::Free) {
-                (true, true, false) => 1,
-                (true, false, true) => 0,
-                _ => 1 - side.min(1),
-            };
-            let w = width.unwrap_or(1.5 * pitch);
-            let depth = depth.unwrap_or(0.1 * pitch);
-            if !(w.is_finite() && w >= pitch * (1.0 - 1e-9)) {
-                return Err(DocError::Invalid(format!(
-                    "a relief groove is at least one pitch ({} mm) wide, so the thread runs out into it",
-                    show_mm(pitch)
-                )));
-            }
-            if !(depth.is_finite() && depth >= 0.0) {
-                return Err(DocError::Invalid("a relief groove's depth is a length of zero or more past the thread's root".into()));
-            }
-            let (r_lo, r_hi) = match ends.get(inner).copied().unwrap_or(End::Free) {
-                End::Free => {
-                    return Err(DocError::Invalid(
-                        "a relief groove goes where the thread ends against material (a shoulder, a blind hole's bottom, or partway along the face with a length); this thread's inner end runs off a free end of the face"
-                            .into(),
-                    ));
-                }
-                // Partway along the face: included at the inner end of the thread's length.
-                End::Inside if inner == 1 => (b - w, b),
-                End::Inside => (a, a + w),
-                // Against the shoulder or the hole's bottom.
-                _ if inner == 1 => (hi - w, hi),
-                _ => (lo, lo + w),
-            };
-            // The thread keeps some full-form length before its relief.
-            let keeps = if inner == 1 { r_lo - a } else { b - r_hi };
-            if !(keeps > pitch * 1e-3) {
-                return Err(DocError::Invalid(format!(
-                    "a relief groove {} mm wide leaves this thread no length: make it narrower or the thread longer",
-                    show_mm(w)
-                )));
-            }
-            // At a shoulder or a hole's bottom the groove stops clear of it as a square stop
-            // does, and the relief takes its last turn away; the trim to the shoulder's plane
-            // isn't needed.
-            if let Some(end) = ends.get_mut(inner)
-                && *end == End::Shoulder
-            {
-                *end = End::Closed;
-            }
-            Some(Relief { lo: r_lo, hi: r_hi, depth, side: inner, stop: 0.5 * (r_lo + r_hi) })
-        }
-    };
+    let ends = [kind(a, 0)?, kind(b, 1)?];
     if form.is_taper() && ask.modeled && ends.get(side) != Some(&End::Free) {
         return Err(DocError::Invalid(format!(
             "a taper pipe thread starts at a free end, the pipe's end or the {}: start it there (`from`, a point near that end)",
@@ -590,27 +569,49 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         form,
         hand: ask.hand,
         starts,
-        design_root: ask.design_root,
     };
     // A hole already as wide as the thread's major diameter (a 12 mm hole for M12) has no wall to
     // cut a groove into: the bore is narrowed to the thread's minor diameter first.
     let narrow = (ask.modeled && cyl.internal && tapped.is_none() && !form.is_taper())
-        .then(|| form.groove(major, pitch, true))
+        .then(|| form.groove_of(&info.designation, major, pitch, true))
+        .transpose()
+        .map_err(DocError::Invalid)?
         .filter(|g| !(g.root_r - cyl.radius >= g.basic_depth / 4.0))
         .map(|g| g.crest_r);
-    Ok(ThreadOn {
-        info,
-        cyl,
-        ends,
-        steep: ask.steep,
-        ease,
-        from: side,
-        narrow,
-        clearance: ask.clearance,
-        relief,
-        shoulder_unchecked: unchecked,
-        picked: ask.from.is_some(),
-    })
+    Ok(ThreadOn { info, cyl, ends, steep: ask.steep, ease, from: side, narrow, shoulder_unchecked: unchecked })
+}
+
+/// The axial extent, in `cyl`'s coordinates, of every face of `body` on `cyl`'s cylinder, when it
+/// has more than one (a bore a cross hole cut into pieces); `None` for a single face. Each
+/// piece's extent is read from its exact outline and mapped onto `cyl`'s axis by the kernel.
+fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, f64)> {
+    use kernel::services::face_pair::{CylinderFace, axial_range_in};
+    if body.is_mesh() {
+        return None;
+    }
+    let region = body.exact_bounds().ok()?;
+    let tol = (body.size() * 1e-6).max(1e-6);
+    let picked = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius: cyl.radius };
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
+    let q = solidcraft_develop::Query::new(body.record());
+    let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
+    for f in 0..body.record().faces.len() {
+        let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
+        if !kernel::same_surface(&picked, &s, tol * 100.0, &region) {
+            continue;
+        }
+        // The piece's extent along its own axis, from its outline in its own chart.
+        let chart = crate::sheet_surface_convert::cylinder_chart(body, &q, f, tol)?;
+        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in chart.outer.polyline(tol) {
+            (a, b) = (a.min(p.x), b.max(p.x));
+        }
+        let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !cyl.internal };
+        let [x0, x1] = axial_range_in(&host, &own, [a, b]).ok()?;
+        (count, lo, hi) = (count + 1, lo.min(x0), hi.max(x1));
+    }
+    (count > 1 && lo < hi).then_some((lo, hi))
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -693,14 +694,14 @@ fn thread_grooves(
         None => d,
     };
     let d = taper.map_or(d, |(d0, _)| d0);
-    let profile = |d: f64| {
-        let mut g = form.groove_with(d, p, t.internal, t.design_root);
+    let profile = |d: f64| -> Result<crate::thread_forms::GrooveProfile> {
+        let mut g = form.groove_of(&t.designation, d, p, t.internal).map_err(DocError::Invalid)?;
         if steep == SteepFlank::Start {
             std::mem::swap(&mut g.flank_lo, &mut g.flank_hi);
         }
-        g
+        Ok(g)
     };
-    let g = profile(d);
+    let g = profile(d)?;
     let alt = |dia: f64| form.fit(dia, t.internal).map(|(n, q)| form.format(n, q, q)).filter(|a| *a != t.designation);
     // How deep the groove cuts into the material: from the hole wall out to the internal
     // thread's root, or from the shaft's surface in to the external thread's root. Next to
@@ -708,7 +709,7 @@ fn thread_grooves(
     // unthreaded.
     let basic = g.basic_depth;
     let depth = if t.internal { g.root_r - radius } else { radius - g.root_r };
-    let drill = show_mm(form.drill(d, p));
+    let drill = show_mm(form.drill_of(&t.designation, d, p).map_err(DocError::Invalid)?);
     if !(depth >= basic / 4.0) {
         let (m, dia) = (&t.designation, 2.0 * radius);
         let cut = format!("it would cut {:.2} mm of the thread's {basic:.2} mm depth", depth.max(0.0));
@@ -733,7 +734,8 @@ fn thread_grooves(
     let section_of = |g: &crate::thread_forms::GrooveProfile| -> (Vec<Vec2>, f64) {
         let (tl, th) = (g.flank_lo.tan(), g.flank_hi.tan());
         if taper.is_none() {
-            let (r0, r1) = if t.internal { (radius.min(g.crest_r) - 0.1 * p, g.root_r) } else { (g.root_r, radius.max(d / 2.0) + 0.05 * p) };
+            let reach = g.reach(p);
+            let (r0, r1) = if t.internal { (radius.min(g.crest_r) - reach, g.root_r) } else { (g.root_r, radius.max(d / 2.0) + reach) };
             let ((lo0, hi0), (lo1, hi1)) = (g.extents(p, r0), g.extents(p, r1));
             let wide = g.width(p, if t.internal { r0 } else { r1 });
             return (vec![Vec2::new(r0, -lo0), Vec2::new(r1, -lo1), Vec2::new(r1, hi1), Vec2::new(r0, hi0)], wide);
@@ -809,7 +811,7 @@ fn thread_grooves(
     let mut r0 = r0;
     let taper_rate = match taper {
         Some(_) => {
-            section = section_of(&profile(major_at(s0))).0;
+            section = section_of(&profile(major_at(s0))?).0;
             r0 = radii(&section).0;
             (major_at(s0 + lead) - major_at(s0)) / 2.0
         }
@@ -910,7 +912,7 @@ fn taper_envelope(t: &ThreadInfo, radius: f64, ends: [End; 2], (d0, from): (f64,
     let plane = Plane { origin: t.axis_point + k * at, x: u, y: into };
     let pts = if t.internal {
         // The minor cone shrinks into the hole: what lies inside it, down to well inside the hole.
-        let minor0 = t.form.groove(d0, p, true).crest_r;
+        let minor0 = t.form.groove_of(&t.designation, d0, p, true).map_err(DocError::Invalid)?.crest_r;
         let rm = |y: f64| minor0 - y / 32.0;
         if !(rm(-e) > radius) {
             return Ok(None);
@@ -960,156 +962,11 @@ fn trim_at_shoulders(mut tool: Body, axis: Vec3, ends: [End; 2], face: (f64, f64
 /// Evaluate a thread feature: a cosmetic thread is listed in the model's threads, a modelled
 /// one cut into its body.
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let ready = prepare(doc, vals, f, st)?;
-    if let Ready::Many(ref items) = ready
-        && super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature
-        && items.iter().all(|r| matches!(r, Ready::Cut { tip: (ThreadTip::None, _, _), .. }))
-    {
-        let selected: Vec<&ThreadOn> = items
-            .iter()
-            .filter_map(|r| match r {
-                Ready::Cut { on, .. } => Some(on.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let continuous_flanks = items.iter().any(|r| matches!(r, Ready::Cut { continuous_flanks: true, .. }));
-        match cut_grouped(st, &selected, continuous_flanks) {
-            Ok(Some(next)) => {
-                *st = next;
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(DocError::Kernel(_)) => {
-                #[cfg(test)]
-                super::cost_tests::count(|c| c.grouped_thread_fallbacks += 1);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    finish(st, ready, warning)
-}
-
-/// A thread feature worked out on the state it starts from, before anything is cut: what
-/// [`finish`] marks or cuts. A pattern's copies are all worked out first on the part as drilled,
-/// which is meshed once for all of them, then cut one after another.
-pub(super) enum Ready {
-    /// A cosmetic thread, listed in the model's threads.
-    Marked(ThreadInfo),
-    /// A modelled thread, with its chamfered tip (and its angle and depth when given).
-    Cut { on: Box<ThreadOn>, tip: (ThreadTip, Option<f64>, Option<f64>), continuous_flanks: bool },
-    /// Multiple faces in one Thread feature.
-    Many(Vec<Ready>),
-}
-
-impl Ready {
-    /// The box (lowest and highest corner) a modelled thread's cuts stay within: its face's
-    /// length along the axis and a little beyond, and its diameter and more around it. `None`
-    /// for a cosmetic thread, which cuts nothing.
-    pub(super) fn reach(&self) -> Option<(Vec3, Vec3)> {
-        match self {
-            Ready::Marked(_) => None,
-            Ready::Cut { on, .. } => on.reach(),
-            Ready::Many(items) => {
-                let mut acc: Option<(Vec3, Vec3)> = None;
-                for item in items {
-                    if let Some((lo, hi)) = item.reach() {
-                        acc = Some(match acc {
-                            None => (lo, hi),
-                            Some((alo, ahi)) => (
-                                Vec3::new(alo.x.min(lo.x), alo.y.min(lo.y), alo.z.min(lo.z)),
-                                Vec3::new(ahi.x.max(hi.x), ahi.y.max(hi.y), ahi.z.max(hi.z)),
-                            ),
-                        });
-                    }
-                }
-                acc
-            }
-        }
-    }
-}
-
-impl ThreadOn {
-    /// [`Ready::reach`] of this thread.
-    pub(super) fn reach(&self) -> Option<(Vec3, Vec3)> {
-        let t = &self.info;
-        let k = *t.axis;
-        let margin = 2.0 * t.pitch + self.clearance + 1.0;
-        let r = t.major_diameter.max(2.0 * self.cyl.radius) + margin;
-        let a = t.axis_point + k * (self.cyl.start.min(t.start) - margin);
-        let b = t.axis_point + k * (self.cyl.end.max(t.end) + margin);
-        // A disc of radius r across the axis reaches r * sqrt(1 - k_i^2) along each axis i.
-        let half = Vec3::new(r * (1.0 - k.x * k.x).max(0.0).sqrt(), r * (1.0 - k.y * k.y).max(0.0).sqrt(), r * (1.0 - k.z * k.z).max(0.0).sqrt());
-        let lo = Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) - half;
-        let hi = Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) + half;
-        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
-    }
-}
-
-/// Whether any two of `reaches` (modelled threads' boxes, see [`ThreadOn::reach`]) meet, or one
-/// is unknown: their threads are then worked out one after another, each on the part the last
-/// one left, as a feature at a time would.
-pub(super) fn reaches_meet(reaches: &[Option<(Vec3, Vec3)>]) -> bool {
-    let known: Vec<(Vec3, Vec3)> = reaches.iter().flatten().copied().collect();
-    if known.len() < reaches.iter().filter(|r| r.is_some()).count() {
-        return true;
-    }
-    known.iter().enumerate().any(|(i, (a0, a1))| {
-        known.iter().skip(i + 1).any(|(b0, b1)| a0.x <= b1.x && b0.x <= a1.x && a0.y <= b1.y && b0.y <= a1.y && a0.z <= b1.z && b0.z <= a1.z)
-    })
-}
-
-/// A copy of `st` whose bodies keep the meshes made of them: the walls of many copies found on
-/// one part mesh it once.
-pub(super) fn probe_state(st: &ModelState) -> ModelState {
-    let mut probe = st.clone();
-    for b in &mut probe.bodies {
-        b.body = b.body.keeping_meshes();
-    }
-    probe
-}
-
-/// Marks or cuts what [`prepare`] worked out.
-pub(super) fn finish(st: &mut ModelState, ready: Ready, warning: &mut Option<String>) -> Result<()> {
-    let (on, tip, continuous_flanks) = match ready {
-        Ready::Marked(info) => {
-            st.threads.push(info);
-            return Ok(());
-        }
-        Ready::Cut { on, tip, continuous_flanks } => (*on, tip, continuous_flanks),
-        Ready::Many(items) => {
-            for item in items {
-                finish(st, item, warning)?;
-            }
-            return Ok(());
-        }
-    };
-    if let Some(r) = on.narrow {
-        let note = format!(
-            "narrowed the {} mm hole to {} mm (the {} thread's minor diameter) so the thread has material to cut into",
-            show_mm(2.0 * on.cyl.radius),
-            show_mm(2.0 * r),
-            on.info.designation
-        );
-        *warning = Some(match warning.take() {
-            Some(w) => format!("{w}; {note}"),
-            None => note,
-        });
-    }
-    if let Some(note) = cut_with_flanks(st, on, tip, continuous_flanks)? {
-        *warning = Some(match warning.take() {
-            Some(w) => format!("{w}; {note}"),
-            None => note,
-        });
-    }
-    Ok(())
-}
-
-/// Works out thread feature `f` on `st`, cutting nothing: see [`Ready`].
-pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Ready> {
     let FeatureKind::Thread {
         face,
         designation,
         length,
+        offset,
         modeled,
         continuous_flanks,
         from,
@@ -1123,9 +980,6 @@ pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
         chamfer_angle,
         chamfer_depth,
         steep_flank,
-        tolerance_class,
-        clearance,
-        relief,
         old_auto_size,
         additional_faces,
         target_bodies: _,
@@ -1141,8 +995,18 @@ pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     if *tip != ThreadTip::None && !*modeled {
         return Err(DocError::Invalid("a chamfered tip is cut only on a modelled thread".into()));
     }
+    if *tip != ThreadTip::None && *form == ThreadForm::Custom {
+        return Err(DocError::Invalid(crate::thread_forms::CUSTOM_TIP.into()));
+    }
     if *to_bottom && (!*modeled || ease_out.is_some()) {
         return Err(DocError::Invalid("a thread runs to the bottom only when it is modelled and its end does not fade out".into()));
+    }
+    let offset = offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+    if !(offset >= 0.0 && offset.is_finite()) {
+        return Err(DocError::Invalid(THREAD_OFFSET_NEGATIVE.into()));
+    }
+    if offset > 0.0 && *tip == ThreadTip::Start {
+        return Err(DocError::Invalid(THREAD_OFFSET_WITH_TIP.into()));
     }
     let extent = match (length, up_to) {
         (Some(e), _) => Extent::Length(val(vals, e, Kind::Length)?),
@@ -1153,6 +1017,7 @@ pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     // A default form keeps historical inference (`Tr20x4`), but never opts into Unified.
     // New Unified Thread features store their form explicitly at command creation.
     let form = (*form != ThreadForm::Metric).then_some(*form);
+    let designation = designation.as_deref().map(|text| doc.eval_thread_designation(text, vals));
     let ask = ThreadAsk {
         form,
         designation: designation.as_deref(),
@@ -1161,28 +1026,17 @@ pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
         steep: *steep_flank,
         extent,
         from: from.map(|q| q.0),
+        offset,
         modeled: *modeled,
         ease_out: (0.0, 0.0),
         to_bottom: *to_bottom,
         tapped: false,
         old_auto_size: *old_auto_size,
-        // Set below, once the clearance is known.
-        design_root: false,
-        clearance: clearance.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0),
-        relief: match relief {
-            None => None,
-            Some(r) => Some((
-                r.width.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?,
-                r.depth.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?,
-            )),
-        },
     };
     if ease_out.is_some() && !*modeled {
         return Err(DocError::Invalid("a runout is cut only on a modelled thread".into()));
     }
-    // A thread made to a fit (a tolerance class, or a clearance) is cut to the design root.
-    let design_root = tolerance_class.is_some() || ask.clearance > 0.0;
-    let ask = ThreadAsk { ease_out: runout(vals, ease_out)?, design_root, ..ask };
+    let ask = ThreadAsk { ease_out: runout(vals, ease_out)?, ..ask };
     let angle = if *modeled { chamfer_angle.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()? } else { None };
     let depth = if *modeled { chamfer_depth.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()? } else { None };
     let mut selected: Vec<ThreadOn> = Vec::new();
@@ -1200,21 +1054,45 @@ pub(super) fn prepare(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
             selected.push(on);
         }
     }
-    let mut items: Vec<Ready> = selected
-        .into_iter()
-        .map(|on| {
-            if !*modeled {
-                Ready::Marked(on.info)
-            } else {
-                Ready::Cut { on: Box::new(on), tip: (*tip, angle, depth), continuous_flanks: *continuous_flanks }
+    if *modeled && *tip == ThreadTip::None && selected.len() > 1 && super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature {
+        match cut_grouped(st, &selected, *continuous_flanks) {
+            Ok(Some(next)) => {
+                *st = next;
+                return Ok(());
             }
-        })
-        .collect();
-    if items.len() == 1 {
-        Ok(items.pop().unwrap())
-    } else {
-        Ok(Ready::Many(items))
+            Ok(None) => {}
+            Err(DocError::Kernel(_)) => {
+                #[cfg(test)]
+                super::cost_tests::count(|c| c.grouped_thread_fallbacks += 1);
+            }
+            Err(error) => return Err(error),
+        }
     }
+    for on in selected {
+        if !*modeled {
+            st.threads.push(on.info);
+            continue;
+        }
+        if let Some(r) = on.narrow {
+            let note = format!(
+                "narrowed the {} mm hole to {} mm (the {} thread's minor diameter) so the thread has material to cut into",
+                show_mm(2.0 * on.cyl.radius),
+                show_mm(2.0 * r),
+                on.info.designation
+            );
+            *warning = Some(match warning.take() {
+                Some(w) => format!("{w}; {note}"),
+                None => note,
+            });
+        }
+        if let Some(note) = cut_with_flanks(st, on, (*tip, angle, depth), *continuous_flanks)? {
+            *warning = Some(match warning.take() {
+                Some(w) => format!("{w}; {note}"),
+                None => note,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A runout as (mm, pitches): ISO 3508's standard 2.5 P and short 1.25 P, or a length.
@@ -1258,11 +1136,8 @@ fn groove_tool(
 
 /// Separate external grooves on one body can share its cut and its final validity check.
 /// Unsupported or overlapping tool sets retain the ordinary per-face cutter.
-fn cut_grouped(st: &ModelState, selected: &[&ThreadOn], continuous_flanks: bool) -> Result<Option<ModelState>> {
-    if selected
-        .iter()
-        .any(|on| on.info.internal || on.info.form.is_taper() || on.narrow.is_some() || on.shoulder_unchecked || on.clearance > 0.0 || on.relief.is_some())
-    {
+fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) -> Result<Option<ModelState>> {
+    if selected.iter().any(|on| on.info.internal || on.info.form.is_taper() || on.narrow.is_some() || on.shoulder_unchecked) {
         return Ok(None);
     }
     let mut groups: BTreeMap<&str, Vec<&ThreadOn>> = BTreeMap::new();
@@ -1290,7 +1165,7 @@ fn cut_grouped(st: &ModelState, selected: &[&ThreadOn], continuous_flanks: bool)
         let body = kernel::boolean(&original.body, &tool, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the threads removed everything".into()))?;
         // The check also keeps a bad shoulder trim on the established per-face fallback path.
         super::check_feature_body(&body)?;
-        let faces = crate::lineage::Lineage::unnamed(&tool);
+        let faces = crate::lineage::Lineage::groove(&tool);
         let lineage = original.traced().lineage.and_then(|lineage| crate::lineage::Lineage::step(&body, &[&lineage, &faces]));
         checked.push((original.name.clone(), body.clone()));
         if let Some(slot) = next.bodies.get_mut(index) {
@@ -1300,6 +1175,92 @@ fn cut_grouped(st: &ModelState, selected: &[&ThreadOn], continuous_flanks: bool)
     // Nothing enters the live state or its validation scope until every target succeeded.
     for (name, body) in checked {
         super::remember_checked_thread_output(&name, &body);
+    }
+    Ok(Some(next))
+}
+
+/// The box one tap's groove tool lies in: the groove reaches at most the major radius and
+/// overruns a free end by one pitch.
+fn tap_tool_box(on: &ThreadOn) -> Option<solidcraft_geom::Aabb3> {
+    let pad = on.info.pitch + on.ease[0] + on.ease[1];
+    let (lo, hi) = (on.info.start.min(on.info.end) - pad, on.info.start.max(on.info.end) + pad);
+    let axis = *on.info.axis;
+    let bounds = solidcraft_geom::Aabb3::from_iter([on.info.axis_point + axis * lo, on.info.axis_point + axis * hi])
+        .inflated(on.info.major_diameter * 0.5 + on.info.pitch);
+    (bounds.min.is_finite() && bounds.max.is_finite() && !bounds.is_empty()).then_some(bounds)
+}
+
+fn tap_tools_apart(group: &[&ThreadOn]) -> bool {
+    let mut boxes = Vec::with_capacity(group.len());
+    for on in group {
+        let Some(bounds) = tap_tool_box(on) else { return false };
+        if boxes.iter().any(|other| bounds.meets(other)) {
+            return false;
+        }
+        boxes.push(bounds);
+    }
+    true
+}
+
+/// Plain internal taps lying apart share one cut per body and its one validity check. `None`
+/// leaves every tap on [`cut`]: an unsupported tap, overlapping tools or a refused boolean.
+pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn]) -> Result<Option<ModelState>> {
+    if ons.len() < 2 || super::EVAL_VALIDATION.get() != kernel::Validation::EachFeature {
+        return Ok(None);
+    }
+    if ons
+        .iter()
+        .any(|on| !on.info.internal || on.info.form.is_taper() || on.narrow.is_some() || on.shoulder_unchecked || on.ends.contains(&End::Shoulder))
+    {
+        return Ok(None);
+    }
+    let mut groups: BTreeMap<&str, Vec<&ThreadOn>> = BTreeMap::new();
+    for on in ons {
+        groups.entry(on.info.body.as_str()).or_default().push(on);
+    }
+    if groups.values().any(|group| !tap_tools_apart(group)) {
+        return Ok(None);
+    }
+    let mut next = st.clone();
+    let mut checked = Vec::new();
+    for (name, group) in groups {
+        let index = st.bodies.iter().position(|body| body.name == name).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
+        let original = st.bodies.get(index).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
+        let mut tools = Vec::with_capacity(group.len());
+        for on in group {
+            match groove_tool(&on.info, on.cyl, on.ends, on.steep, on.ease, on.cyl.radius, None, false) {
+                Ok(tool) => tools.push(tool),
+                Err(DocError::Kernel(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        let tool = match tools.as_slice() {
+            [one] => one.clone(),
+            many => match kernel::join_apart(many) {
+                Ok(Some(one)) => one,
+                Ok(None) | Err(_) => return Ok(None),
+            },
+        };
+        #[cfg(test)]
+        super::cost_tests::count(|c| c.thread_cuts += 1);
+        let body = match kernel::boolean(&original.body, &tool, BoolOp::Cut) {
+            Ok(Some(body)) => body,
+            Ok(None) => return Err(DocError::Invalid("the threads removed everything".into())),
+            Err(_) => return Ok(None),
+        };
+        if super::check_feature_body(&body).is_err() {
+            return Ok(None);
+        }
+        let faces = crate::lineage::Lineage::groove(&tool);
+        let lineage = original.traced().lineage.and_then(|lineage| crate::lineage::Lineage::step(&body, &[&lineage, &faces]));
+        checked.push((original.name.clone(), body.clone()));
+        if let Some(slot) = next.bodies.get_mut(index) {
+            *slot = original.remade(Traced { body, lineage, recipe: None });
+        }
+    }
+    // Nothing enters the live state or its validation scope until every body succeeded.
+    for (name, body) in &checked {
+        super::remember_checked_thread_output(name, body);
     }
     Ok(Some(next))
 }
@@ -1316,46 +1277,14 @@ fn cut_with_flanks(
     (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
     continuous_flanks: bool,
 ) -> Result<Option<String>> {
-    let ThreadOn { info: mut t, mut cyl, ends, steep, ease, from: from_side, narrow, clearance, relief, shoulder_unchecked, picked } = on;
+    let ThreadOn { info: t, cyl, ends, steep, ease, from: from_side, narrow, shoulder_unchecked } = on;
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-    let mut input = mb.traced();
-    let mut radius = cyl.radius;
-    // The face's own radius: a clearance turns the face down (or opens it up) only along the
-    // thread, and a relief past the thread's end meets the face as it was.
-    let face_radius = cyl.radius;
-    if clearance > 0.0 {
-        let radial = clearance / 2.0;
-        let r0 = if cyl.internal { radius - 0.1 * t.pitch } else { radius - radial };
-        let r1 = if cyl.internal { radius + radial } else { radius + 0.1 * t.pitch };
-        if !(r0 > 0.0 && r1 > r0 && r0.is_finite() && r1.is_finite()) {
-            return Err(DocError::Invalid("thread modeling clearance leaves no usable radius".into()));
-        }
-        let k = *t.axis;
-        let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
-        let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-        let lo = t.start.max(cyl.start);
-        let hi = t.end.min(cyl.end);
-        let plane = Plane { origin: t.axis_point + k * lo, x: u, y: k };
-        let pts = [Vec2::new(r0, 0.0), Vec2::new(r1, 0.0), Vec2::new(r1, hi - lo), Vec2::new(r0, hi - lo)];
-        let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: Vec::new() };
-        let tool = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU)?
-            .pop()
-            .ok_or_else(|| DocError::Invalid("the thread clearance".into()))?;
-        let cut =
-            kernel::boolean(&input.body, &tool, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the thread clearance removed everything".into()))?;
-        let unnamed = crate::lineage::Lineage::unnamed(&tool);
-        let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
-        input = Traced { body: cut, lineage, recipe: None };
-        let sign = if cyl.internal { 1.0 } else { -1.0 };
-        t.major_diameter += sign * clearance;
-        cyl.radius += sign * radial;
-        radius = cyl.radius;
-    }
+    let (mut input, radius) = (mb.traced(), cyl.radius);
     // A hole wider than the thread needs is filled in to the thread's minor radius over the
     // threaded length first, so the groove has the wall to cut into.
     let mut groove_radius = radius;
-    if let Some(r_min) = narrow.map(|r| r + if clearance > 0.0 { clearance / 2.0 } else { 0.0 }) {
+    if let Some(r_min) = narrow {
         let (lo, hi) = ((t.start - ease[0]).max(cyl.start), (t.end + ease[1]).min(cyl.end));
         let k = *t.axis;
         let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
@@ -1376,32 +1305,18 @@ fn cut_with_flanks(
         // faces, has to lie wholly in the material; otherwise the hole is refused, as before #11609.
         let e = t.pitch * 1e-3;
         if kernel::boolean(&ring(radius + e, r_out - e, e, hi - lo - e)?, &input.body, BoolOp::Cut)?.is_some() {
-            let (m, drill) = (&t.designation, show_mm(t.form.drill(t.major_diameter, t.pitch)));
+            let (m, drill) = (&t.designation, show_mm(t.form.drill_of(&t.designation, t.major_diameter, t.pitch).map_err(DocError::Invalid)?));
             return Err(DocError::Invalid(format!(
                 "this {} mm hole is too wide for a modelled {m} thread and can't be filled in to fit it: its wall is open along the thread (a cross hole, a cut through the side or a slanted end); drill {drill} mm for {m}",
                 show_mm(2.0 * radius)
             )));
         }
         let sleeve = ring(r_min, r_out, 0.0, hi - lo)?;
-        // Where the hole breaks out through a flat side (past the part's edge, into a slot), the
-        // fill stops at that side: it stands in for material the hole took, never adds any
-        // outside the part.
-        let mut sleeve = Some(sleeve);
-        for (n, d) in kernel::sides_beside_cylinder(&input.body, &cyl) {
-            let Some(unit) = n.normalized() else { continue };
-            let side = Plane::from_normal(unit * d, unit).ok_or_else(|| DocError::Invalid("the side a hole breaks out through".into()))?;
-            sleeve = match sleeve {
-                Some(s) => kernel::half_space(&s, &side, false)?.0,
-                None => None,
-            };
-        }
-        if let Some(sleeve) = sleeve {
-            let filled =
-                kernel::boolean(&input.body, &sleeve, BoolOp::Union)?.ok_or_else(|| DocError::Invalid("narrowing the hole removed everything".into()))?;
-            let unnamed = crate::lineage::Lineage::unnamed(&sleeve);
-            let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&filled, &[&l, &unnamed]));
-            input = Traced { body: filled, lineage, recipe: None };
-        }
+        let filled =
+            kernel::boolean(&input.body, &sleeve, BoolOp::Union)?.ok_or_else(|| DocError::Invalid("narrowing the hole removed everything".into()))?;
+        let unnamed = crate::lineage::Lineage::unnamed(&sleeve);
+        let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&filled, &[&l, &unnamed]));
+        input = Traced { body: filled, lineage, recipe: None };
         groove_radius = r_min;
     }
     // The exact grooves: SMLib's screw sweeps, cut by one B-rep boolean.
@@ -1414,26 +1329,10 @@ fn cut_with_flanks(
         }
         false => None,
     };
-    // The relief's radius: the thread's root (after any clearance) and its depth past it. A
-    // thread that stops partway along the face runs its groove on into the relief and stops
-    // square there, so the relief takes the square stop away.
-    let relief_cut = relief.map(|r| {
-        let root = t.form.groove_with(t.major_diameter, t.pitch, t.internal, t.design_root).root_r;
-        (r, if t.internal { root + r.depth } else { root - r.depth })
-    });
-    if let Some(r) = relief
-        && ends.get(r.side) == Some(&End::Inside)
-    {
-        if r.side == 1 {
-            t.end = r.stop;
-        } else {
-            t.start = r.stop;
-        }
-    }
     // Preserve historical construction order when rebuilding an older feature.
     let chamfer = |mut input: Traced| -> Result<Traced> {
         if tip != ThreadTip::None {
-            for cone in tip_cones(&t, radius, ends, (tip, from_side, picked), angle, depth, taper)? {
+            for cone in tip_cones(&t, radius, ends, (tip, from_side), angle, depth, taper)? {
                 let cut =
                     kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
                 let unnamed = crate::lineage::Lineage::unnamed(&cone);
@@ -1481,35 +1380,10 @@ fn cut_with_flanks(
     });
     let (nb, groove_tool, checked) = made?;
     let nb = nb.ok_or_else(|| DocError::Invalid("the thread removed everything".into()))?;
-    // The groove's faces have no role to name them by.
-    let groove = crate::lineage::Lineage::unnamed(&groove_tool);
+    // The groove's ends are its sweep's caps; its walls have no role to name them by.
+    let groove = crate::lineage::Lineage::groove(&groove_tool);
     let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &groove]));
-    let mut nb = Traced { body: nb, lineage, recipe: None };
-    if let Some((r, r_groove)) = relief_cut {
-        // A ring from the relief's radius out past the surface (external), or from inside the
-        // bore out to it (internal), over the relief's span, revolved about the axis.
-        let (r0, r1) = if t.internal {
-            (groove_radius.min(radius).min(face_radius) - 0.1 * t.pitch, r_groove)
-        } else {
-            (r_groove, radius.max(face_radius) + 0.1 * t.pitch)
-        };
-        if !(r0 > 0.0 && r1 > r0 && r0.is_finite() && r1.is_finite()) {
-            return Err(DocError::Invalid("the relief groove is deeper than the shaft".into()));
-        }
-        let k = *t.axis;
-        let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
-        let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-        let plane = Plane { origin: t.axis_point + k * r.lo, x: u, y: k };
-        let pts = [Vec2::new(r0, 0.0), Vec2::new(r1, 0.0), Vec2::new(r1, r.hi - r.lo), Vec2::new(r0, r.hi - r.lo)];
-        let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: Vec::new() };
-        let ring = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU)?
-            .pop()
-            .ok_or_else(|| DocError::Invalid("the relief groove".into()))?;
-        let cut = kernel::boolean(&nb.body, &ring, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the relief groove removed everything".into()))?;
-        let unnamed = crate::lineage::Lineage::unnamed(&ring);
-        let lineage = nb.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
-        nb = Traced { body: cut, lineage, recipe: None };
-    }
+    let nb = Traced { body: nb, lineage, recipe: None };
     let nb = if continuous_flanks { nb } else { chamfer(nb)? };
     if let Some(slot) = st.bodies.get_mut(i) {
         // A later tip boolean needs its own check; the unmodified shoulder cut already passed.
@@ -1536,12 +1410,15 @@ fn tip_cones(
     t: &ThreadInfo,
     radius: f64,
     ends: [End; 2],
-    (tip, from, picked): (ThreadTip, usize, bool),
+    (tip, from): (ThreadTip, usize),
     angle: Option<f64>,
     depth: Option<f64>,
     taper: Option<(f64, usize)>,
 ) -> Result<Vec<Body>> {
-    let g = t.form.groove(t.major_diameter, t.pitch, t.internal);
+    if t.internal {
+        return Err(DocError::Invalid("a chamfered tip is for an external thread (ISO 4753); countersink the hole's entry instead".into()));
+    }
+    let g = t.form.groove_of(&t.designation, t.major_diameter, t.pitch, false).map_err(DocError::Invalid)?;
     let a = angle.unwrap_or(std::f64::consts::FRAC_PI_4);
     if !(a > 1f64.to_radians() && a < 89f64.to_radians()) {
         return Err(DocError::Invalid("the chamfer's angle to the axis must be between 1° and 89°".into()));
@@ -1552,9 +1429,6 @@ fn tip_cones(
         Some((d0, _)) => d0 + (t.end - t.start) / 16.0,
         None => t.major_diameter,
     };
-    if t.internal {
-        return entry_chamfers(t, radius, ends, (tip, from, picked), a, depth, major);
-    }
     let depth = match (depth, t.form) {
         (Some(d), _) => d,
         // ISO 724: d3 = d1 - H/6 = d - 2 (17/24) H.
@@ -1580,7 +1454,6 @@ fn tip_cones(
     let e = 0.5 * t.pitch;
     let mut out = Vec::new();
     let free = |side: usize| ends.get(side) == Some(&End::Free);
-    let from = start_end(ends, from, picked);
     if tip == ThreadTip::Start && !free(from) {
         return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from its free end".into()));
     }
@@ -1599,75 +1472,6 @@ fn tip_cones(
     }
     if out.is_empty() {
         return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
-    }
-    Ok(out)
-}
-
-/// The end a chamfered start goes on: the one the thread starts from, or, where no end was picked
-/// and that end is closed (a thread over the whole face, started by default from its shoulder or
-/// a hole's bottom), the face's other end when that one is free. A picked end is kept.
-fn start_end(ends: [End; 2], from: usize, picked: bool) -> usize {
-    let free = |side: usize| ends.get(side) == Some(&End::Free);
-    let other = 1 - from.min(1);
-    if !picked && !free(from) && free(other) && ends.get(from) != Some(&End::Inside) { other } else { from }
-}
-
-/// The entry chamfer of an internal thread at its free ends (`tip` as for an external one), the
-/// thread's lead-in, not a screw head's countersink: the material inside a cone `a` to the axis
-/// (default 45°, 90° included) that reaches the
-/// diameter 2 (r_crest + `depth`) at the hole's mouth, cut after the groove so the first teeth run
-/// into it. `depth` is radial from the thread's crest (the minor diameter) outward; by default
-/// the cone reaches 0.1 P past the major diameter at the mouth, so no knife-edge first tooth is
-/// left. A taper thread's crest and major follow its taper at each end.
-fn entry_chamfers(
-    t: &ThreadInfo,
-    radius: f64,
-    ends: [End; 2],
-    (tip, from, picked): (ThreadTip, usize, bool),
-    a: f64,
-    depth: Option<f64>,
-    major: impl Fn(usize) -> f64,
-) -> Result<Vec<Body>> {
-    let g = t.form.groove(t.major_diameter, t.pitch, true);
-    let k = *t.axis;
-    let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
-    let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-    let slope = a.tan();
-    let e = 0.5 * t.pitch;
-    let free = |side: usize| ends.get(side) == Some(&End::Free);
-    let from = start_end(ends, from, picked);
-    if tip == ThreadTip::Start && !free(from) {
-        return Err(DocError::Invalid(
-            "the end the thread starts from is not the hole's mouth (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from the mouth".into(),
-        ));
-    }
-    // How far the crest lies inside the major radius, the same at either end of a taper.
-    let tooth = t.major_diameter / 2.0 - g.crest_r;
-    let mut out = Vec::new();
-    for (side, at, out_dir) in [(0usize, t.start, -k), (1, t.end, k)] {
-        if !free(side) || (tip == ThreadTip::Start && side != from) {
-            continue;
-        }
-        let crest = major(side) / 2.0 - tooth;
-        let r_f = match depth {
-            Some(d) if d.is_finite() && d > 0.0 => crest + d,
-            Some(_) => return Err(DocError::Invalid("the entry chamfer's depth must be a length past the thread's minor diameter".into())),
-            None => major(side) / 2.0 + 0.1 * t.pitch,
-        };
-        // From inside the bore (in the air, past the narrowed wall too) out to the cone.
-        let r_in = crest.min(radius) - 0.1 * t.pitch;
-        if !(r_in > 0.0 && r_f > r_in && r_f.is_finite()) {
-            return Err(DocError::Invalid("the entry chamfer doesn't fit this hole".into()));
-        }
-        // In the plane: x radial, y outward along the axis from the mouth.
-        let plane = Plane { origin: t.axis_point + k * at, x: u, y: out_dir };
-        let pts = [Vec2::new(r_in, e), Vec2::new(r_f, e), Vec2::new(r_f, 0.0), Vec2::new(r_in, -(r_f - r_in) / slope)];
-        let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: Vec::new() };
-        let mut ring = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU)?;
-        out.push(ring.pop().ok_or_else(|| DocError::Invalid("entry chamfer".into()))?);
-    }
-    if out.is_empty() {
-        return Err(DocError::Invalid("an entry chamfer needs the hole's mouth: a free end of the thread, with no material past it".into()));
     }
     Ok(out)
 }
@@ -1699,14 +1503,12 @@ mod tests {
             steep: SteepFlank::default(),
             extent: Extent::Full,
             from: None,
+            offset: 0.0,
             modeled: true,
             ease_out: (0.0, 0.0),
             to_bottom: false,
             tapped: false,
             old_auto_size: false,
-            clearance: 0.0,
-            relief: None,
-            design_root: false,
         }
     }
 
@@ -1715,6 +1517,21 @@ mod tests {
         let mut st = ModelState::default();
         st.bodies.push(ModelBody::new("Part".into(), body, 1));
         thread_on(&st, 1, Vec3::new(5.0, 0.0, z), &ask()).unwrap().ends
+    }
+
+    /// A Thread saved without a form keeps reading a custom designation as the refused metric
+    /// text it was; with the form, it is the custom size, its callout as written.
+    #[test]
+    fn a_formless_custom_designation_stays_a_refused_metric_one() {
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Part".into(), kernel::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 20.0).unwrap(), 1));
+        let at = Vec3::new(5.0, 0.0, 10.0);
+        let old = ThreadAsk { designation: Some("C10x1.5x90"), modeled: false, ..ask() };
+        let e = thread_on(&st, 1, at, &old).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("is a custom designation, not metric"), "{e}");
+        let new = ThreadAsk { form: Some(ThreadForm::Custom), ..old };
+        let on = thread_on(&st, 1, at, &new).unwrap();
+        assert_eq!((on.info.designation.as_str(), on.info.form, on.info.pitch), ("C10x1.5x90", ThreadForm::Custom, 1.5));
     }
 
     /// A shoulder that stays beyond the face's end takes the trim. One rising back along the face
