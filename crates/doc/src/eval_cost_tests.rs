@@ -978,6 +978,7 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
         form: crate::thread_forms::ThreadForm::default(),
         hand: crate::thread_forms::ThreadHand::default(),
         starts: 1,
+        design_root: false,
     }]];
 
     let mut model = Model::new();
@@ -2405,6 +2406,7 @@ fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copie
                 form: Default::default(),
                 hand: Default::default(),
                 starts: 1,
+                design_root: false,
             });
         }
     }
@@ -2620,6 +2622,9 @@ fn marking(p: Vec3) -> FeatureKind {
         chamfer_angle: None,
         chamfer_depth: None,
         steep_flank: Default::default(),
+        tolerance_class: None,
+        clearance: None,
+        relief: None,
         continuous_flanks: false,
         old_auto_size: false,
         additional_faces: Vec::new(),
@@ -7477,6 +7482,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
         form: ThreadForm::Metric,
         hand: ThreadHand::Right,
         starts: 1,
+        design_root: false,
     };
     let mut with_other_thread = before.clone();
     with_other_thread.threads.push(sample_thread("Other", "M8"));

@@ -4007,7 +4007,7 @@ fn whole_extrude_sketch_key(f: &Feature, st: &ModelState) -> Option<(u64, u64)> 
 }
 
 fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
-    let crate::ThreadInfo { feature, body, designation, major_diameter, radius, pitch, internal, axis_point, axis, start, end, form, hand, starts } =
+    let crate::ThreadInfo { feature, body, designation, major_diameter, radius, pitch, internal, axis_point, axis, start, end, form, hand, starts, design_root } =
         t;
     feature.hash(h);
     body.hash(h);
@@ -4024,6 +4024,7 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     form.hash(h);
     hand.hash(h);
     starts.hash(h);
+    design_root.hash(h);
 }
 
 impl EvalKey {

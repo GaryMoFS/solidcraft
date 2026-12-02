@@ -985,7 +985,7 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
     doc.set_param("lead_in", "0 mm", Some("mm"), None).unwrap();
     let mut o = Options::default();
     let mut p = json!({});
-    put_params(&mut p, "", &o, &[]);
+    put_params(&mut p, "", &o, &[], false);
     assert_eq!(p.get("offset"), None, "{p}");
     assert!(!o.starts_at_an_end(&doc));
     for none in ["  ", "0", "0 mm", "0 in", "lead_in"] {
@@ -998,7 +998,7 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
     }
     o.offset = "4 mm".into();
     let mut p = json!({});
-    put_params(&mut p, "", &o, &[]);
+    put_params(&mut p, "", &o, &[], false);
     assert_eq!(p["offset"], "4 mm");
 }
 

@@ -775,6 +775,7 @@ pub use topo::cylinder_face_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::seam_flags;
+pub use topo::sides_beside_cylinder;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;
 pub use tspline::fitted_nurbs_sheet;
