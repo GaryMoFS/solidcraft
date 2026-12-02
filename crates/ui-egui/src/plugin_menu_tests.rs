@@ -2339,9 +2339,12 @@ fn entries_only_a_docked_panel_runs_stay_out_of_the_plugins_group_and_menu() {
         ["bin", "panel", "pick", "quick", "refresh", "row-edit", "settings-change"],
         "buttons, toolbar items, form changes, list picks and table edits name panel entries"
     );
+    // SolidCraft fork (plugins-tab): a plugin's commands share one split button on the PLUGINS
+    // tab; the panel helpers stay out of its entries.
     let buttons = ribbon_buttons(&app);
+    assert_eq!(buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["plugin_entry:bins:bin"], "one button for the plugin");
     assert_eq!(
-        buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+        buttons[0].entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
         ["plugin_entry:bins:bin", "plugin_entry:bins:panel", "plugin_entry:bins:inspect"],
         "panel helpers leave the Plugins group; entries with a slot or no panel use stay"
     );

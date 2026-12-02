@@ -2167,11 +2167,13 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                         .size()
                         .x
                         + 32.0;
-                    let width = ribbon::menu_width(
-                        ui,
-                        b.entries.iter().map(|e| (e.label.as_str(), "", e.icon.as_str(), false)),
-                    )
-                    .max(heading_w);
+                    // The widest entry row (icon, gap, label and the row's end), at least 200.
+                    let width = b
+                        .entries
+                        .iter()
+                        .map(|e| ui.painter().layout_no_wrap(e.label.clone(), FontId::proportional(t.font_button), t.text).size().x + 60.0)
+                        .fold(200.0, f32::max)
+                        .max(heading_w);
                     let mut chosen: Option<String> = None;
                     Container::new(ui.ctx(), Surface::Popup).menu(arrow).frame(ui_kit::Menu::frame()).show(|ui| {
                         ui.set_width((width - t.space_6 * 2.0 - 2.0).max(160.0));
